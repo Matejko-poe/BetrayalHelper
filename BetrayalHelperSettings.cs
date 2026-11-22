@@ -40,10 +40,18 @@ namespace BetrayalHelper
         public ToggleNode ShowBoardOverview { get; set; }
         // Append board changes, decisions and plan snapshots to ConfigDirectory/history (jsonl + stats.json).
         public ToggleNode RecordHistory { get; set; } = new ToggleNode(true);
+        // Outcome analysis (before/after board comparison, Analysis tab, outcomes.jsonl / analysis.json). Off by default; needs RecordHistory.
+        public ToggleNode EnableAnalysis { get; set; } = new ToggleNode(false);
         // Show #1/#2/#3 click-order labels above encounter members (frames always stay).
         public ToggleNode ShowPriorityOrder { get; set; } = new ToggleNode(true);
         public ButtonNode ReloadRules { get; set; } = new ButtonNode();
         public ToggleNode Enable { get; set; } = new ToggleNode(false);
+
+        // Byte offset of the syndicate board state vector (two adjacent pointers: start, end) relative to
+        // SyndicatePanel.Address. Verified live as 0x3F8 until 2026-11-17 and 0x400 on 2026-11-20 (moved by +8); auto-corrected when invalid. Changed from the System
+        // tab's deep check ("Use +N"), not here. See BetrayalHelper.cs RunDeepCheck / docs/MEMORY_OFFSETS.md.
+        [IgnoreMenu]
+        public RangeNode<int> StateVectorOffset { get; set; } = new RangeNode<int>(0x400, 0, 4096);
 
         // Current Atlas passive tree (poedb Atlas_passive_skill, Betrayal mastery).
         // Only nodes that change Execute / Interrogate rank outcomes affect decisions.

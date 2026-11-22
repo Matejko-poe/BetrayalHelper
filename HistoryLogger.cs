@@ -52,10 +52,22 @@ namespace BetrayalHelper
         public long EventId => _eventId;
         public IReadOnlyDictionary<string, long> Counters => _counters;
 
+        /// <summary>Before/after analysis of decisions (outcomes.jsonl, analysis.json).</summary>
+        public OutcomeAnalyzer Analyzer { get; }
+        /// <summary>Outcome analysis is optional (off by default): when this returns false the analyzer is never fed or saved.</summary>
+        public Func<bool> AnalysisEnabled { get; set; } = () => false;
+
+        /// <summary>Current placement plan (configured member -> division), refreshed by the plugin before each board read.</summary>
+        public Dictionary<string, string> Targets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Board as last read (null before the first read).</summary>
+        public BoardSnapshot? LastBoard => _prev;
+
         public HistoryLogger(string baseDir)
         {
             _dir = Path.Combine(baseDir, "history");
             _statsPath = Path.Combine(_dir, "stats.json");
+            Analyzer = new OutcomeAnalyzer(_dir);
             try
             {
                 System.IO.Directory.CreateDirectory(_dir);
@@ -92,6 +104,7 @@ namespace BetrayalHelper
             long now = Environment.TickCount64;
             if (!force && now - _lastStatsSave < 60_000) return;
             _lastStatsSave = now;
+            if (AnalysisEnabled()) Analyzer.Save(force);
             try
             {
                 lock (_lock)
@@ -121,13 +134,15 @@ namespace BetrayalHelper
             _lastEventTick = Environment.TickCount64;
             Write("decisions.jsonl", new { t = Now(), type = "event_closed", eventId = _eventId });
             Count("events.closed");
+            if (AnalysisEnabled()) Analyzer.EventClosed();
         }
 
-        public void RecordDecision(string signature, object record, string recommended, string eventAction)
+        public void RecordDecision(string signature, object record, string recommended, string eventAction, DecisionContext? ctx = null)
         {
             if (signature == _lastDecisionSignature) return;
             _lastDecisionSignature = signature;
             Write("decisions.jsonl", record);
+            if (ctx != null && AnalysisEnabled()) Analyzer.BeginDecision(ctx, _prev);
             Count("decisions.total");
             Count("decisions.recommended." + recommended);
             Count("decisions.event." + eventAction + ".recommended." + recommended);
@@ -144,10 +159,12 @@ namespace BetrayalHelper
             int changes = 0;
             long sinceEvent = (_eventOpen || _eventId > 0) ? (Environment.TickCount64 - _lastEventTick) / 1000 : long.MaxValue;
             long attach = (_eventOpen || _pendingAttach || sinceEvent <= 15) ? _eventId : 0;
+            var diffs = new List<BoardDiff>();
 
             void Change(string field, string who, object? from, object? to)
             {
                 changes++;
+                diffs.Add(new BoardDiff { Field = field, Who = who, From = from?.ToString(), To = to?.ToString() });
                 Write("board.jsonl", new { t = Now(), type = "change", field, who, from, to, eventId = attach, area });
                 Count("changes." + field);
             }
@@ -164,6 +181,7 @@ namespace BetrayalHelper
                     relations = cur.Relations.Count
                 });
                 _prev = cur;
+                if (AnalysisEnabled()) Analyzer.OnBoard(null, cur, diffs, area, Targets);
                 return 0;
             }
 
@@ -192,7 +210,9 @@ namespace BetrayalHelper
                 Change("relation_removed", r, null, null);
 
             if (changes > 0 && !_eventOpen) _pendingAttach = false;
+            var previous = _prev;
             _prev = cur;
+            if (AnalysisEnabled()) Analyzer.OnBoard(previous, cur, diffs, area, Targets);
             return changes;
         }
     }

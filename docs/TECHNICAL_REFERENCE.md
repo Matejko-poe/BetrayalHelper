@@ -80,6 +80,7 @@ Division is ready when `ReadDivisionIntel()[division] >= 100` (M-INTEL), `Should
 ### 2.4 Intelligence events (`IntelligenceAction`, text `+N <Division> Intelligence`)
 
 - Division is run-wanted: `useful = min(N, 100 - currentIntel)`; score `useful x 6` (`x 9` in CatarinaFocus), `+25` if the event reaches 100.
+- Readiness guard: the full value above applies only when the division is ready (leader and chosen members in place at rank 3, `DivisionReadyIgnoringIntel`). Otherwise `2` per useful point, no completion bonus, and `PrematureIntelPenalty`: `-80` if the gain reaches 100, `-25` if it reaches 85+. The same penalty applies to StealIntelligence and to the intel part of Interrogate (assumed +6). Reason: a full bar hides the division from maps, so the setup must be finished first. The Board Overview shows a red "NOT READY, finish before 100%" line from 70% intel.
 - Division not run-wanted (Filler): intel is free, `+1` per useful point (beats Release, never beats a real option). Same formula for the `+N Division Intelligence` part of Bargain events (`BuildIntelOutcome`).
 
 ### 2.5 Execute (case `Execute`)

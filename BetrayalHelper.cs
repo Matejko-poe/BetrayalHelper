@@ -84,6 +84,8 @@ namespace BetrayalHelper
         string _lastInterrogationCounterText = "not checked";
         string _interrogationQueueEventKey = "";
         bool _cachedInterrogationQueueFull;
+        long _interrogationQueueReadTick;
+        string _lastPrisonDiag = "";
         string _faqSearch = "";
         string _relationshipNormalization = "none (no relationship preview)";
 
@@ -133,7 +135,7 @@ namespace BetrayalHelper
         {
             Name = "BetrayalHelper";
             NormalizeSettingsNames();
-            try { if (Settings.RecordHistory.Value) _history = new HistoryLogger(ConfigDirectory); } catch { }
+            try { if (Settings.RecordHistory.Value) _history = new HistoryLogger(ConfigDirectory) { AnalysisEnabled = () => Settings.EnableAnalysis.Value }; } catch { }
             LogMessage("BetrayalHelper build: intel-follows-run-policy (2026-11-17)", 5, Color.Green);
             return true;
         }
@@ -183,12 +185,17 @@ namespace BetrayalHelper
         public override void AreaChange(AreaInstance area)
         {
             _history?.Count("areas");
+            try { if (Settings.EnableAnalysis.Value) _history?.Analyzer.OnAreaChange(area?.Name ?? GameController?.Area?.CurrentArea?.Name ?? ""); } catch { }
             _history?.SaveStats(true);
             hasClosedWindow = false;
             _closedOverviewForCurrentPanel = false;
         }
 
         private record SystemCheck(string Name, string Status, string Detail);
+
+        private record StateVectorCandidate(int Offset, int MatchedNames, int SampledEntries, bool IsCurrent, string Detail);
+        private record DeepCheckResult(DateTime At, int BytesScanned, List<StateVectorCandidate> Candidates, string Detail);
+        private DeepCheckResult? _lastDeepCheck;
 
         private string ReadStateString(ExileCore.Shared.Interfaces.IMemory mem, long ptr)
         {
@@ -220,12 +227,13 @@ namespace BetrayalHelper
             }
             catch (Exception ex) { rows.Add(new SystemCheck("Board source (HUD first, memory fallback)", "FAIL", ex.Message)); }
 
+            int vecOff = Settings.StateVectorOffset.Value;
             long start = 0, end = 0;
-            try { start = mem.Read<long>(panel.Address + 0x3F8); end = mem.Read<long>(panel.Address + 0x400); } catch { }
+            try { start = mem.Read<long>(panel.Address + vecOff); end = mem.Read<long>(panel.Address + vecOff + 8); } catch { }
             long len = end - start;
             bool vecOk = start != 0 && len > 0 && len % 160 == 0 && len / 160 <= 40;
-            rows.Add(new SystemCheck("State vector (panel+0x3F8)", vecOk ? "OK" : "FAIL",
-                vecOk ? $"{len / 160} entries, stride 160 B" : $"start=0x{start:X} end=0x{end:X} length={len} (offset moved by a patch, or open the board once)"));
+            rows.Add(new SystemCheck($"State vector (panel+0x{vecOff:X})", vecOk ? "OK" : "FAIL",
+                vecOk ? $"{len / 160} entries, stride 160 B" : $"start=0x{start:X} end=0x{end:X} length={len} (offset moved by a patch, or open the board once - run Deep check below)"));
             if (!vecOk)
                 return rows;
 
@@ -352,9 +360,238 @@ namespace BetrayalHelper
             return rows;
         }
 
+        /// <summary>
+        /// Scans SyndicatePanel.Address+0..+0x800 for an offset whose (start,end) pointer pair decodes a
+        /// state vector where sampled entries' target names resolve to a known master - the same anchor
+        /// technique as DelveMap's Health > Deep check (biome name anchor), but anchored on master names
+        /// instead. Run it from the System tab when the state vector row is FAIL after a patch.
+        /// </summary>
+        private DeepCheckResult RunDeepCheck()
+        {
+            var panel = GameController?.Game?.IngameState?.IngameUi?.SyndicatePanel;
+            var mem = GameController?.Memory;
+            if (panel == null || mem == null || panel.Address == 0)
+                return new DeepCheckResult(DateTime.Now, 0, new List<StateVectorCandidate>(), "panel or memory interface unavailable (not in game?)");
+
+            const int scanRange = 0x800;
+            int current = Settings.StateVectorOffset.Value;
+            var candidates = new List<StateVectorCandidate>();
+
+            for (int o = 0; o <= scanRange - 8; o += 8)
+            {
+                long start = 0, end = 0;
+                try { start = mem.Read<long>(panel.Address + o); end = mem.Read<long>(panel.Address + o + 8); }
+                catch { continue; }
+                long len = end - start;
+                if (start == 0 || len <= 0 || len % 160 != 0) continue;
+                int n = (int)(len / 160);
+                if (n < 1 || n > 40) continue;
+
+                int sampled = Math.Min(n, 6);
+                int matched = 0;
+                for (int i = 0; i < sampled; i++)
+                {
+                    long st = start + i * 160;
+                    try
+                    {
+                        long targetPtr = mem.Read<long>(st + 0x08);
+                        long namePtr = targetPtr != 0 ? mem.Read<long>(targetPtr) : 0;
+                        string name = NormalizeName(ReadStateString(mem, namePtr));
+                        if (allMasters.Contains(name)) matched++;
+                    }
+                    catch { }
+                }
+                if (matched == 0) continue;
+                candidates.Add(new StateVectorCandidate(o, matched, sampled, o == current,
+                    $"{matched}/{sampled} entries resolve to a known master name"));
+            }
+
+            candidates = candidates.OrderByDescending(c => c.MatchedNames).ThenByDescending(c => c.IsCurrent).Take(10).ToList();
+            string detail = candidates.Count == 0
+                ? $"no offset in +0..+0x{scanRange:X} produced a valid, name-resolving state vector - open the Syndicate board once and retry"
+                : candidates[0].IsCurrent
+                    ? $"current offset +0x{current:X} is still the best match ({candidates[0].MatchedNames}/{candidates[0].SampledEntries})"
+                    : $"best candidate +0x{candidates[0].Offset:X} ({candidates[0].MatchedNames}/{candidates[0].SampledEntries} names) looks better than the current +0x{current:X}";
+
+            return new DeepCheckResult(DateTime.Now, scanRange, candidates, detail);
+        }
+
+        // ImGui.Text/TextColored/TextWrapped/TextDisabled treat the string as a printf format: a '%' in dynamic text
+        // (intel 70%, "30% chance") makes the C runtime abort the whole HUD (0xc0000409). All plugin text goes through these.
+        private static void SafeText(string s) => ImGui.TextUnformatted(s);
+
+        private static void SafeTooltip(string s)
+        {
+            ImGui.BeginTooltip();
+            ImGui.TextUnformatted(s);
+            ImGui.EndTooltip();
+        }
+
+        private static void SafeTextColored(System.Numerics.Vector4 color, string s)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, color);
+            ImGui.TextUnformatted(s);
+            ImGui.PopStyleColor();
+        }
+
+        private static void SafeTextDisabled(string s) => SafeTextColored(new System.Numerics.Vector4(0.5f, 0.5f, 0.5f, 1f), s);
+
+        private static void SafeTextWrapped(string s)
+        {
+            ImGui.PushTextWrapPos();
+            ImGui.TextUnformatted(s);
+            ImGui.PopTextWrapPos();
+        }
+
+        /// <summary>
+        /// Before/after analysis of what happens on the board after each decision (see OutcomeAnalyzer):
+        /// whether placement actually progresses, how often moves land, and what displaces correct members.
+        /// </summary>
+        private void DrawAnalysisTab()
+        {
+            var green = new System.Numerics.Vector4(0.3f, 1f, 0.4f, 1f);
+            var red = new System.Numerics.Vector4(1f, 0.4f, 0.4f, 1f);
+            var amber = new System.Numerics.Vector4(1f, 0.75f, 0.2f, 1f);
+
+            bool analysisOn = Settings.EnableAnalysis.Value;
+            if (ImGui.Checkbox("Enable analysis (collects before/after data into the history folder)", ref analysisOn))
+                Settings.EnableAnalysis.Value = analysisOn;
+            if (!analysisOn)
+            {
+                SafeTextWrapped("Analysis is off (default). Nothing is compared or written to outcomes.jsonl / analysis.json. Enable it to learn how recommendations move members between divisions, how safehouse runs change the board and what happens after them.");
+                return;
+            }
+            if (_history == null)
+            {
+                SafeTextWrapped("History recording is off (RecordHistory). Enable it in Configuration and restart the plugin to collect analysis data.");
+                return;
+            }
+            var an = _history.Analyzer;
+            var targets = BuildTargetMap();
+            var board = _history.LastBoard;
+
+            SafeTextWrapped("After every encounter choice the plugin compares the board before and after (who moved where, ranks, prison, intel) and learns how well the recommendations move members into their divisions. Data is collected only while the Syndicate board is open. Raw records: outcomes.jsonl and analysis.json in the history folder.");
+            ImGui.Spacing();
+
+            if (ImGui.Button("Copy report to clipboard"))
+                ImGui.SetClipboardText(an.BuildReport(targets, board));
+            ImGui.SameLine();
+            if (ImGui.Button("Open history folder"))
+            {
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{an.Directory}\"") { UseShellExecute = true }); } catch { }
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Reset analysis"))
+                an.Reset();
+            if (an.PendingEventId > 0)
+                SafeTextColored(amber, $"Event #{an.PendingEventId} is being observed; its result appears a few seconds after the board settles.");
+
+            ImGui.Separator();
+            ImGui.TextUnformatted("Findings");
+            foreach (var line in an.BuildInsights(targets, board))
+            {
+                ImGui.Bullet();
+                ImGui.SameLine();
+                SafeTextWrapped(line);
+            }
+
+            ImGui.Separator();
+            ImGui.TextUnformatted("Placement plan now (as of the last board read)");
+            if (ImGui.BeginTable("##an_place", 7, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+            {
+                foreach (var h in new[] { "Member", "Target", "Now", "Rank", "Event member", "Move to target offered / taken", "Displaced" })
+                    ImGui.TableSetupColumn(h);
+                ImGui.TableHeadersRow();
+                foreach (var kv in targets.OrderBy(k => k.Value).ThenBy(k => k.Key))
+                {
+                    BoardSnapshot? b = board;
+                    HistoryMember? hm = null;
+                    b?.Members.TryGetValue(kv.Key, out hm);
+                    bool ok = hm != null && string.Equals(hm.Job, kv.Value, StringComparison.OrdinalIgnoreCase);
+                    var ms = an.Stats.Members.TryGetValue(kv.Key, out var m0) ? m0 : new MemberStat();
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0); ImGui.TextUnformatted(kv.Key);
+                    ImGui.TableSetColumnIndex(1); ImGui.TextUnformatted(kv.Value);
+                    ImGui.TableSetColumnIndex(2); SafeTextColored(ok ? green : red, hm?.Job ?? "off board");
+                    ImGui.TableSetColumnIndex(3); ImGui.TextUnformatted(hm == null ? "-" : $"{hm.Rank}/3");
+                    ImGui.TableSetColumnIndex(4); ImGui.TextUnformatted(ms.Events.ToString());
+                    ImGui.TableSetColumnIndex(5); ImGui.TextUnformatted($"{ms.MoveToTargetOffered} / {ms.MoveToTargetTaken}");
+                    ImGui.TableSetColumnIndex(6); ImGui.TextUnformatted(ms.DisplacedFromTarget.ToString());
+                }
+                ImGui.EndTable();
+            }
+
+            ImGui.Separator();
+            ImGui.TextUnformatted("Event type -> what it did (inferred) ");
+            if (ImGui.BeginTable("##an_actions", 5, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+            {
+                foreach (var h in new[] { "Event -> inferred action", "Count", "Matched recommendation", "Avg placed change", "Avg rank-sum change" })
+                    ImGui.TableSetupColumn(h);
+                ImGui.TableHeadersRow();
+                foreach (var a in an.Stats.Actions.OrderByDescending(a => a.Value.Resolved))
+                {
+                    int n = Math.Max(1, a.Value.Resolved);
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0); ImGui.TextUnformatted(a.Key);
+                    ImGui.TableSetColumnIndex(1); ImGui.TextUnformatted(a.Value.Resolved.ToString());
+                    ImGui.TableSetColumnIndex(2); ImGui.TextUnformatted($"{a.Value.RecommendedMatch} ({100 * a.Value.RecommendedMatch / n}%)");
+                    ImGui.TableSetColumnIndex(3); ImGui.TextUnformatted($"{a.Value.PlanDeltaSum / n:+0.00;-0.00;0.00}");
+                    ImGui.TableSetColumnIndex(4); ImGui.TextUnformatted($"{a.Value.RankDeltaSum / n:+0.00;-0.00;0.00}");
+                }
+                ImGui.EndTable();
+            }
+
+            ImGui.Separator();
+            ImGui.TextUnformatted("Safehouse runs (newest first): board before the run vs after");
+            if (an.Stats.RunSeries.Count == 0)
+                SafeTextDisabled("None yet. A run is recorded when you enter a safehouse, leave it and open the Syndicate board again.");
+            else if (ImGui.BeginTable("##an_runs", 8, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+            {
+                foreach (var h in new[] { "Time", "Division", "Ready before", "Intel", "Placed", "Rank sum", "Moves / rank +- ", "Missing before" })
+                    ImGui.TableSetupColumn(h);
+                ImGui.TableHeadersRow();
+                foreach (var rp in an.Stats.RunSeries.AsEnumerable().Reverse().Take(10))
+                {
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0); ImGui.TextUnformatted(rp.T);
+                    ImGui.TableSetColumnIndex(1); ImGui.TextUnformatted(rp.Division);
+                    ImGui.TableSetColumnIndex(2); SafeTextColored(rp.ReadyBefore ? green : red, rp.ReadyBefore ? "yes" : "NO");
+                    ImGui.TableSetColumnIndex(3); ImGui.TextUnformatted($"{rp.IntelBefore} -> {rp.IntelAfter}");
+                    ImGui.TableSetColumnIndex(4); ImGui.TextUnformatted($"{rp.PlacedBefore} -> {rp.PlacedAfter}/{rp.Target}");
+                    ImGui.TableSetColumnIndex(5); ImGui.TextUnformatted($"{rp.RankSumBefore} -> {rp.RankSumAfter}");
+                    ImGui.TableSetColumnIndex(6); ImGui.TextUnformatted($"{rp.JobMoves} / +{rp.RankUp} -{rp.RankDown}");
+                    ImGui.TableSetColumnIndex(7); SafeTextWrapped(rp.Missing.Length == 0 ? "-" : rp.Missing);
+                }
+                ImGui.EndTable();
+            }
+
+            ImGui.Separator();
+            ImGui.TextUnformatted("Last events (newest first)");
+            if (ImGui.BeginTable("##an_series", 7, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
+            {
+                foreach (var h in new[] { "Time", "Event", "Member (division, rank)", "Recommended", "Did (inferred)", "Placed", "Rank sum" })
+                    ImGui.TableSetupColumn(h);
+                ImGui.TableHeadersRow();
+                foreach (var p in an.Stats.Series.AsEnumerable().Reverse().Take(15))
+                {
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0); ImGui.TextUnformatted(p.T);
+                    ImGui.TableSetColumnIndex(1); ImGui.TextUnformatted($"#{p.EventId} {p.Action}");
+                    string memberInfo = p.Member.Length == 0 ? "-"
+                        : $"{p.Member} ({(p.JobBefore == p.JobAfter || p.JobAfter.Length == 0 ? p.JobBefore : p.JobBefore + " -> " + p.JobAfter)}, R{p.RankBefore}{(p.RankAfter != p.RankBefore ? "->R" + p.RankAfter : "")}){(p.MoveTarget.Length > 0 ? " moves to " + p.MoveTarget : "")}";
+                    ImGui.TableSetColumnIndex(2); ImGui.TextUnformatted(memberInfo);
+                    ImGui.TableSetColumnIndex(3); ImGui.TextUnformatted(p.Recommended);
+                    ImGui.TableSetColumnIndex(4); SafeTextColored(p.Followed ? green : amber, p.Inferred);
+                    ImGui.TableSetColumnIndex(5); ImGui.TextUnformatted($"{p.Placed}/{p.Target}");
+                    ImGui.TableSetColumnIndex(6); ImGui.TextUnformatted($"{p.RankSum}/{p.RankMax}");
+                }
+                ImGui.EndTable();
+            }
+        }
+
         private void DrawSystemTab()
         {
-            ImGui.TextWrapped("Live check of every game-memory read this plugin depends on. The plugin works from memory only: if a row is FAIL, recommendations that rely on it are unreliable.");
+            SafeTextWrapped("Live check of every game-memory read this plugin depends on. The plugin works from memory only: if a row is FAIL, recommendations that rely on it are unreliable.");
             ImGui.Spacing();
             List<SystemCheck> rows;
             try { rows = RunSystemChecks(); }
@@ -362,7 +599,7 @@ namespace BetrayalHelper
 
             int fail = rows.Count(r => r.Status == "FAIL"), warn = rows.Count(r => r.Status == "WARN");
             var sumColor = fail > 0 ? new System.Numerics.Vector4(1f, 0.3f, 0.3f, 1f) : warn > 0 ? new System.Numerics.Vector4(1f, 0.75f, 0.2f, 1f) : new System.Numerics.Vector4(0.3f, 1f, 0.4f, 1f);
-            ImGui.TextColored(sumColor, fail > 0 ? $"{fail} read(s) FAILED" : warn > 0 ? $"All reads OK, {warn} warning(s)" : "All reads OK");
+            SafeTextColored(sumColor, fail > 0 ? $"{fail} read(s) FAILED" : warn > 0 ? $"All reads OK, {warn} warning(s)" : "All reads OK");
             ImGui.Spacing();
 
             if (ImGui.BeginTable("##system_checks", 3, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
@@ -384,13 +621,33 @@ namespace BetrayalHelper
                         "WARN" => new System.Numerics.Vector4(1f, 0.75f, 0.2f, 1f),
                         _ => new System.Numerics.Vector4(0.6f, 0.6f, 0.6f, 1f)
                     };
-                    ImGui.TextColored(c, r.Status);
+                    SafeTextColored(c, r.Status);
                     ImGui.TableSetColumnIndex(2);
                     ImGui.PushTextWrapPos(0f);
                     ImGui.TextUnformatted(r.Detail);
                     ImGui.PopTextWrapPos();
                 }
                 ImGui.EndTable();
+            }
+
+            ImGui.Spacing();
+            ImGui.Separator();
+            SafeTextWrapped("Deep check: if the state vector row above is FAIL after a patch, scan panel+0..+0x800 for the offset whose entries resolve to known master names (same anchor technique as DelveMap's Health tab), then apply the best one.");
+            if (ImGui.Button("Deep check"))
+            {
+                try { _lastDeepCheck = RunDeepCheck(); }
+                catch (Exception ex) { _lastDeepCheck = new DeepCheckResult(DateTime.Now, 0, new List<StateVectorCandidate>(), "deep check failed: " + ex.Message); }
+            }
+            if (_lastDeepCheck != null)
+            {
+                ImGui.TextUnformatted($"Last run {_lastDeepCheck.At:HH:mm:ss}: {_lastDeepCheck.Detail}");
+                foreach (var c in _lastDeepCheck.Candidates)
+                {
+                    ImGui.TextUnformatted($"  +0x{c.Offset:X}: {c.Detail}{(c.IsCurrent ? " (current)" : "")}");
+                    ImGui.SameLine();
+                    if (ImGui.SmallButton($"Use +0x{c.Offset:X}##statevec{c.Offset}"))
+                        Settings.StateVectorOffset.Value = c.Offset;
+                }
             }
         }
 
@@ -429,6 +686,11 @@ namespace BetrayalHelper
                     DrawDebugStatsTab();
                     ImGui.EndTabItem();
                 }
+                if (ImGui.BeginTabItem("Analysis"))
+                {
+                    DrawAnalysisTab();
+                    ImGui.EndTabItem();
+                }
                 if (ImGui.BeginTabItem("System"))
                 {
                     DrawSystemTab();
@@ -455,14 +717,14 @@ namespace BetrayalHelper
             ImGui.Spacing();
             ImGui.Separator();
             ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.85f, 0.1f, 1f));
-            ImGui.Text("Farming Strategy");
+            SafeText("Farming Strategy");
             ImGui.PopStyleColor();
             ImGui.Separator();
 
             if (ImGui.Button("Apply recommended 3.30 setup (run all 4, reward members)"))
                 ApplyRecommendedSetup();
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Transportation: It That Fled, Gravicius | Research: Vorici, Janus | Fortification: Riker, Rin | Intervention: Jorgin, Hillock\nAll four divisions run. See docs/STRATEGY_3.30.md");
+                SafeTooltip("Transportation: It That Fled, Gravicius | Research: Vorici, Janus | Fortification: Riker, Rin | Intervention: Jorgin, Hillock\nAll four divisions run. See docs/STRATEGY_3.30.md");
             ImGui.Spacing();
 
             int modeIndex = (int)Settings.FarmingMode;
@@ -475,7 +737,9 @@ namespace BetrayalHelper
             if (Settings.FarmingMode == FarmingMode.CatarinaFocus)
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(0.4f, 0.8f, 1f, 1f));
-                ImGui.TextWrapped("Catarina mode: Run ALL 4 safehouses when ready. Each leader has ~5-10% chance to drop Syndicate Medallion (Catarina access). More safehouses/hour = faster Catarina spawns. Board does NOT reset on kill (since 3.26).");
+                ImGui.PushTextWrapPos();
+                ImGui.TextUnformatted("Catarina mode: Run ALL 4 safehouses when ready. Each leader has ~5-10% chance to drop Syndicate Medallion (Catarina access). More safehouses/hour = faster Catarina spawns. Board does NOT reset on kill (since 3.26).");
+                ImGui.PopTextWrapPos();
                 ImGui.PopStyleColor();
 
                 // Auto-set all DivisionShouldRun to true
@@ -483,8 +747,8 @@ namespace BetrayalHelper
                     Settings.DivisionShouldRun[div] = true;
 
                 ImGui.Spacing();
-                ImGui.Text("Preserve configured members (optional):");
-                ImGui.TextWrapped("Checked divisions keep their configured members. Placement in unchecked divisions is ignored.");
+                SafeText("Preserve configured members (optional):");
+                SafeTextWrapped("Checked divisions keep their configured members. Placement in unchecked divisions is ignored.");
                 foreach (var div in new[] { "Transportation", "Fortification", "Research", "Intervention" })
                 {
                     if (!Settings.CatarinaPreserveDivision.ContainsKey(div))
@@ -497,13 +761,13 @@ namespace BetrayalHelper
             else
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(0.7f, 0.7f, 0.7f, 1f));
-                ImGui.TextWrapped("Placement mode: keep the listed members in their divisions and run every division you enable below (default: all four). Disable Run on a division to block it (fill its intel and do not run it).");
+                SafeTextWrapped("Placement mode: keep the listed members in their divisions and run every division you enable below (default: all four). Disable Run on a division to block it (fill its intel and do not run it).");
                 ImGui.PopStyleColor();
             }
 
             // ── Per-division Run/Skip checkboxes ─────────────────────────────
             ImGui.Spacing();
-            ImGui.Text("Division Run Policy (which safehouses to complete):");
+            SafeText("Division Run Policy (which safehouses to complete):");
             var divOrder = new[] { "Transportation", "Fortification", "Research", "Intervention" };
             foreach (var div in divOrder)
             {
@@ -524,13 +788,13 @@ namespace BetrayalHelper
                     ? new System.Numerics.Vector4(0.4f, 1f, 0.4f, 1f)
                     : new System.Numerics.Vector4(0.6f, 0.6f, 0.6f, 1f);
                 ImGui.PushStyleColor(ImGuiCol.Text, roleColor);
-                ImGui.Text($"({roleStr})");
+                SafeText($"({roleStr})");
                 ImGui.PopStyleColor();
             }
 
             ImGui.Spacing();
             ImGui.Separator();
-            ImGui.Text("Division Setup");
+            SafeText("Division Setup");
             ImGui.Separator();
 
             var divisionOrder = new[] { "Transportation", "Fortification", "Research", "Intervention" };
@@ -555,7 +819,7 @@ namespace BetrayalHelper
                     ? new System.Numerics.Vector4(0.4f, 1f, 0.4f, 1f)
                     : new System.Numerics.Vector4(0.8f, 0.8f, 0.8f, 1f);
                 ImGui.PushStyleColor(ImGuiCol.Text, headerColor);
-                ImGui.Text($"  {div}");
+                SafeText($"  {div}");
                 ImGui.PopStyleColor();
                 ImGui.SameLine(160);
 
@@ -641,7 +905,7 @@ namespace BetrayalHelper
 
         private void DrawFaqTab()
         {
-            ImGui.TextWrapped("Search the complete strategy and plugin behaviour guide. Results match category, question and answer text.");
+            SafeTextWrapped("Search the complete strategy and plugin behaviour guide. Results match category, question and answer text.");
             ImGui.SetNextItemWidth(-70);
             ImGui.InputText("##faq_search", ref _faqSearch, 256);
             ImGui.SameLine();
@@ -668,12 +932,14 @@ namespace BetrayalHelper
                 ImGui.TextUnformatted(entry.Question);
                 ImGui.PopTextWrapPos();
                 ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(0.78f, 0.78f, 0.78f, 1f));
-                ImGui.TextWrapped(entry.Answer);
+                ImGui.PushTextWrapPos();
+                ImGui.TextUnformatted(entry.Answer);
+                ImGui.PopTextWrapPos();
                 ImGui.PopStyleColor();
                 ImGui.Separator();
             }
             if (matches == 0)
-                ImGui.TextDisabled("No FAQ topics match this search.");
+                SafeTextDisabled("No FAQ topics match this search.");
             ImGui.EndChild();
         }
 
@@ -697,10 +963,10 @@ namespace BetrayalHelper
             // ── STRATEGIC BOARD GOAL DASHBOARD ─────────────────────────────────────────────
             string modeName = Settings.FarmingMode == FarmingMode.CatarinaFocus ? "Catarina Focus" : "Safehouse Rewards (5-5-2-2)";
             ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.85f, 0.2f, 1f));
-            ImGui.Text($"STRATEGY: {modeName.ToUpper()}");
+            SafeText($"STRATEGY: {modeName.ToUpper()}");
             ImGui.PopStyleColor();
             ImGui.SameLine();
-            ImGui.TextDisabled($"| Syndicate panel: {(panelVisible ? "VISIBLE" : "CLOSED")} | Cached: {ListBetrayalMasters.Count}/{allMasters.Count}");
+            SafeTextDisabled($"| Syndicate panel: {(panelVisible ? "VISIBLE" : "CLOSED")} | Cached: {ListBetrayalMasters.Count}/{allMasters.Count}");
 
             // Calculate strategic KPIs
             int readyFarmCount = ListBetrayalMasters.Count(m => m.GoalStatus == "READY" && m.Score >= 30);
@@ -711,13 +977,13 @@ namespace BetrayalHelper
             ImGui.Spacing();
             ImGui.TextUnformatted("Goal Progress: ");
             ImGui.SameLine();
-            ImGui.TextColored(new System.Numerics.Vector4(0.1f, 1f, 1f, 1f), $"[★ {readyFarmCount} Farm Ready (R3)]");
+            SafeTextColored(new System.Numerics.Vector4(0.1f, 1f, 1f, 1f), $"[★ {readyFarmCount} Farm Ready (R3)]");
             ImGui.SameLine();
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.85f, 0.2f, 1f), $"[▲ {needsRankFarmCount} Need Rank]");
+            SafeTextColored(new System.Numerics.Vector4(1f, 0.85f, 0.2f, 1f), $"[▲ {needsRankFarmCount} Need Rank]");
             ImGui.SameLine();
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.6f, 0.1f, 1f), $"[+ {outsideFarmCount} Farm Outside]");
+            SafeTextColored(new System.Numerics.Vector4(1f, 0.6f, 0.1f, 1f), $"[+ {outsideFarmCount} Farm Outside]");
             ImGui.SameLine();
-            ImGui.TextColored(misplacedCount > 0 ? new System.Numerics.Vector4(1f, 0.25f, 0.25f, 1f) : new System.Numerics.Vector4(0.5f, 0.5f, 0.5f, 1f),
+            SafeTextColored(misplacedCount > 0 ? new System.Numerics.Vector4(1f, 0.25f, 0.25f, 1f) : new System.Numerics.Vector4(0.5f, 0.5f, 0.5f, 1f),
                 $"[✗ {misplacedCount} Misplaced/Intruders]");
 
             // Immediate Action Guidance Banner
@@ -725,25 +991,25 @@ namespace BetrayalHelper
             if (misplacedCount > 0)
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f));
-                ImGui.TextWrapped($"[ACTION PRIORITY: REMOVE INTRUDERS] {misplacedCount} member(s) are misplaced or blocking Farm divisions! Primary action: INTERROGATE intruders down to Rank 0 / Outside.");
+                SafeTextWrapped($"[ACTION PRIORITY: REMOVE INTRUDERS] {misplacedCount} member(s) are misplaced or blocking Farm divisions! Primary action: INTERROGATE intruders down to Rank 0 / Outside.");
                 ImGui.PopStyleColor();
             }
             else if (outsideFarmCount > 0)
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.75f, 0.2f, 1f));
-                ImGui.TextWrapped($"[ACTION PRIORITY: RECRUITMENT] {outsideFarmCount} Farm target(s) are Outside the syndicate! Accept encounters/bargains to recruit them into the board.");
+                SafeTextWrapped($"[ACTION PRIORITY: RECRUITMENT] {outsideFarmCount} Farm target(s) are Outside the syndicate! Accept encounters/bargains to recruit them into the board.");
                 ImGui.PopStyleColor();
             }
             else if (needsRankFarmCount > 0)
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.9f, 0.3f, 1f));
-                ImGui.TextWrapped($"[ACTION PRIORITY: RANK UP] Farm targets are in correct divisions! EXECUTE them in encounters to reach Rank 3 (Captain).");
+                SafeTextWrapped($"[ACTION PRIORITY: RANK UP] Farm targets are in correct divisions! EXECUTE them in encounters to reach Rank 3 (Captain).");
                 ImGui.PopStyleColor();
             }
             else if (readyFarmCount >= 4)
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(0.2f, 1f, 0.4f, 1f));
-                ImGui.TextWrapped($"[BOARD OPTIMAL: READY TO RAID] All Farm targets are Rank 3! Run your Farm safehouses to collect maximum rewards!");
+                SafeTextWrapped($"[BOARD OPTIMAL: READY TO RAID] All Farm targets are Rank 3! Run your Farm safehouses to collect maximum rewards!");
                 ImGui.PopStyleColor();
             }
             ImGui.Separator();
@@ -751,7 +1017,7 @@ namespace BetrayalHelper
             int relationshipRefs = ListBetrayalMasters.Sum(m => m.RelationshipStatuses.Count);
             int rivalRefs = ListBetrayalMasters.Sum(m => m.RelationshipStatuses.Values.Count(x => x == "Rival"));
             int trustedRefs = ListBetrayalMasters.Sum(m => m.RelationshipStatuses.Values.Count(x => x == "Trusted"));
-            ImGui.Text($"Relationship topology: {relationshipRefs / 2} unique links ({rivalRefs / 2} Rival, {trustedRefs / 2} Trusted) | Scoring: {_relationshipNormalization}");
+            SafeText($"Relationship topology: {relationshipRefs / 2} unique links ({rivalRefs / 2} Rival, {trustedRefs / 2} Trusted) | Scoring: {_relationshipNormalization}");
 
             if (ImGui.CollapsingHeader("Relationship topology", ImGuiTreeNodeFlags.None))
             {
@@ -770,7 +1036,7 @@ namespace BetrayalHelper
                         ImGui.TableNextRow();
                         ImGui.TableSetColumnIndex(0); ImGui.TextUnformatted(link.First);
                         ImGui.TableSetColumnIndex(1); ImGui.TextUnformatted(link.Second);
-                        ImGui.TableSetColumnIndex(2); ImGui.TextColored(
+                        ImGui.TableSetColumnIndex(2); SafeTextColored(
                             link.Status == "Rival"
                                 ? new System.Numerics.Vector4(1f, 0.3f, 0.25f, 1f)
                                 : new System.Numerics.Vector4(0.3f, 1f, 0.4f, 1f),
@@ -787,17 +1053,17 @@ namespace BetrayalHelper
                 int ranks = ListBetrayalMasters.Where(m => m.Job == division).Sum(m => m.Rank);
                 string role = Settings.DivisionRoles.TryGetValue(division, out var configuredRole) ? configuredRole : "?";
                 bool run = ShouldRunDivision(division);
-                ImGui.Text($"{division}: {count} members, {ranks} ranks, {role}, {(run ? "Run" : "Skip")}");
+                SafeText($"{division}: {count} members, {ranks} ranks, {role}, {(run ? "Run" : "Skip")}");
             }
 
             ImGui.Separator();
-            ImGui.Text($"Current event action: {(_eventAction.Length == 0 ? "none" : _eventAction)}");
-            ImGui.Text($"Current event member: {(_masterText.Length == 0 ? "none" : _masterText)}");
+            SafeText($"Current event action: {(_eventAction.Length == 0 ? "none" : _eventAction)}");
+            SafeText($"Current event member: {(_masterText.Length == 0 ? "none" : _masterText)}");
             if (_eventText.Length > 0)
-                ImGui.TextWrapped($"Event text: {_eventText}");
-            ImGui.Text($"Last recommendation: {(_lastRecommendedAction?.ToString() ?? "none")} ({_lastRecommendedScore:+#;-#;0})");
-            ImGui.Text($"Interrogation queue at last decision: {(_lastInterrogationQueueFull.HasValue ? (_lastInterrogationQueueFull.Value ? "FULL (3/3)" : "space available") : "not checked")}");
-            ImGui.Text($"Detected prisoner counter: {_lastInterrogationCounterText}");
+                SafeTextWrapped($"Event text: {_eventText}");
+            SafeText($"Last recommendation: {(_lastRecommendedAction?.ToString() ?? "none")} ({_lastRecommendedScore:+#;-#;0})");
+            SafeText($"Interrogation queue at last decision: {(_lastInterrogationQueueFull.HasValue ? (_lastInterrogationQueueFull.Value ? "FULL (3/3)" : "space available") : "not checked")}");
+            SafeText($"Detected prisoner counter: {_lastInterrogationCounterText}");
 
             if (_lastOutcomes.Count > 0 && ImGui.BeginTable("##debug_outcomes", 4, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
             {
@@ -812,7 +1078,7 @@ namespace BetrayalHelper
                     ImGui.TableSetColumnIndex(0); ImGui.TextUnformatted(outcome.Action.ToString());
                     ImGui.TableSetColumnIndex(1); ImGui.TextUnformatted(outcome.Type.ToString());
                     ImGui.TableSetColumnIndex(2); ImGui.TextUnformatted(outcome.Score.ToString());
-                    ImGui.TableSetColumnIndex(3); ImGui.TextWrapped(outcome.Description);
+                    ImGui.TableSetColumnIndex(3); SafeTextWrapped(outcome.Description);
                 }
                 ImGui.EndTable();
             }
@@ -842,7 +1108,7 @@ namespace BetrayalHelper
                     if (member.SlotIndex >= 0)
                         ImGui.TextUnformatted($"Slot #{member.SlotIndex} ({member.ScreenX:0}, {member.ScreenY:0})");
                     else
-                        ImGui.TextDisabled("Not on board");
+                        SafeTextDisabled("Not on board");
 
                     // Col 1: Name
                     ImGui.TableSetColumnIndex(1);
@@ -852,7 +1118,7 @@ namespace BetrayalHelper
                     ImGui.TableSetColumnIndex(2);
                     string divDisplay = member.Job == "None" ? "Outside" : member.Job;
                     if (member.IsLeader)
-                        ImGui.TextColored(new System.Numerics.Vector4(1f, 0.85f, 0.2f, 1f), $"{divDisplay} [L]");
+                        SafeTextColored(new System.Numerics.Vector4(1f, 0.85f, 0.2f, 1f), $"{divDisplay} [L]");
                     else
                         ImGui.TextUnformatted(divDisplay);
 
@@ -862,67 +1128,67 @@ namespace BetrayalHelper
                     {
                         bool isFarm = Settings.DivisionRoles.TryGetValue(member.TargetDivision, out var tr) && tr == "Farm";
                         if (isFarm)
-                            ImGui.TextColored(new System.Numerics.Vector4(0.4f, 1f, 0.4f, 1f), $"{member.TargetDivision} [F]");
+                            SafeTextColored(new System.Numerics.Vector4(0.4f, 1f, 0.4f, 1f), $"{member.TargetDivision} [F]");
                         else
-                            ImGui.TextDisabled(member.TargetDivision);
+                            SafeTextDisabled(member.TargetDivision);
                     }
                     else
                     {
-                        ImGui.TextDisabled("(any filler)");
+                        SafeTextDisabled("(any filler)");
                     }
 
                     // Col 4: Rank
                     ImGui.TableSetColumnIndex(4);
                     if (member.Rank >= 3)
-                        ImGui.TextColored(new System.Numerics.Vector4(0.1f, 1f, 1f, 1f), $"R{member.Rank} ★");
+                        SafeTextColored(new System.Numerics.Vector4(0.1f, 1f, 1f, 1f), $"R{member.Rank} ★");
                     else if (member.Rank > 0)
                         ImGui.TextUnformatted($"R{member.Rank}");
                     else
-                        ImGui.TextDisabled("R0");
+                        SafeTextDisabled("R0");
 
                     // Col 5: Status Badge
                     ImGui.TableSetColumnIndex(5);
                     switch (member.GoalStatus)
                     {
                         case "READY":
-                            ImGui.TextColored(new System.Numerics.Vector4(0.1f, 1f, 1f, 1f), "[★ READY]");
+                            SafeTextColored(new System.Numerics.Vector4(0.1f, 1f, 1f, 1f), "[★ READY]");
                             break;
                         case "NEEDS_RANK":
-                            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.85f, 0.2f, 1f), "[▲ NEED RANK]");
+                            SafeTextColored(new System.Numerics.Vector4(1f, 0.85f, 0.2f, 1f), "[▲ NEED RANK]");
                             break;
                         case "CORRECT":
-                            ImGui.TextColored(new System.Numerics.Vector4(0.2f, 1f, 0.3f, 1f), "[✓ CORRECT]");
+                            SafeTextColored(new System.Numerics.Vector4(0.2f, 1f, 0.3f, 1f), "[✓ CORRECT]");
                             break;
                         case "MISPLACED":
-                            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.25f, 0.25f, 1f), "[✗ MISPLACED]");
+                            SafeTextColored(new System.Numerics.Vector4(1f, 0.25f, 0.25f, 1f), "[✗ MISPLACED]");
                             break;
                         case "OUTSIDE":
-                            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.6f, 0.1f, 1f), "[+ OUTSIDE]");
+                            SafeTextColored(new System.Numerics.Vector4(1f, 0.6f, 0.1f, 1f), "[+ OUTSIDE]");
                             break;
                         default:
-                            ImGui.TextColored(new System.Numerics.Vector4(0.65f, 0.65f, 0.65f, 1f), "[○ FILLER]");
+                            SafeTextColored(new System.Numerics.Vector4(0.65f, 0.65f, 0.65f, 1f), "[○ FILLER]");
                             break;
                     }
 
                     // Col 6: Goal / Action Needed
                     ImGui.TableSetColumnIndex(6);
                     if (member.GoalStatus == "MISPLACED")
-                        ImGui.TextColored(new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f), member.GoalAction);
+                        SafeTextColored(new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f), member.GoalAction);
                     else if (member.GoalStatus == "READY")
-                        ImGui.TextColored(new System.Numerics.Vector4(0.1f, 1f, 1f, 1f), member.GoalAction);
+                        SafeTextColored(new System.Numerics.Vector4(0.1f, 1f, 1f, 1f), member.GoalAction);
                     else if (member.GoalStatus == "NEEDS_RANK")
-                        ImGui.TextColored(new System.Numerics.Vector4(1f, 0.9f, 0.3f, 1f), member.GoalAction);
+                        SafeTextColored(new System.Numerics.Vector4(1f, 0.9f, 0.3f, 1f), member.GoalAction);
                     else
                         ImGui.TextUnformatted(member.GoalAction);
 
                     // Col 7: Score
                     ImGui.TableSetColumnIndex(7);
                     if (member.Score >= 30)
-                        ImGui.TextColored(new System.Numerics.Vector4(0.2f, 1f, 0.3f, 1f), member.Score.ToString());
+                        SafeTextColored(new System.Numerics.Vector4(0.2f, 1f, 0.3f, 1f), member.Score.ToString());
                     else if (member.Score < 0)
-                        ImGui.TextColored(new System.Numerics.Vector4(1f, 0.25f, 0.25f, 1f), member.Score.ToString());
+                        SafeTextColored(new System.Numerics.Vector4(1f, 0.25f, 0.25f, 1f), member.Score.ToString());
                     else
-                        ImGui.TextDisabled(member.Score.ToString());
+                        SafeTextDisabled(member.Score.ToString());
 
                     // Col 8: Topology
                     ImGui.TableSetColumnIndex(8);
@@ -934,7 +1200,7 @@ namespace BetrayalHelper
             }
 
             if (!panelVisible)
-                ImGui.TextDisabled("Open the Syndicate board to refresh live member statistics.");
+                SafeTextDisabled("Open the Syndicate board to refresh live member statistics.");
             ImGui.EndChild();
         }
 
@@ -1015,10 +1281,19 @@ namespace BetrayalHelper
             {
                 if (kv.Value < 100 || !ShouldRunDivision(kv.Key)) continue;
                 var ev = EvaluateSafehouse(kv.Key);
-                if (ev.Status == "GO") _readySafehouses.Add(kv.Key);
-                else _waitingSafehouses[kv.Key] = ev.Status == "WAIT"
-                    ? "WAIT - need rank 3: " + string.Join(", ", ev.NotReady)
-                    : "FIX placement: " + string.Join(", ", ev.Wrong);
+                // At 100% intel the division disappears from maps: nothing is left to fix, the only move is to run it.
+                // Missing members / ranks are only an FYI (what this run will not use), never a reason to wait.
+                _readySafehouses.Add(kv.Key);
+                if (ev.Status != "GO")
+                {
+                    // The leader is killed to finish the run (loses all ranks). Nobody's pick leading = nothing of the plan is lost.
+                    var runLeader = ListBetrayalMasters.FirstOrDefault(m => m.Job == kv.Key && m.IsLeader);
+                    bool leaderChosen = runLeader != null && Settings.DivisionMembers.Values.Any(l => l != null && l.Contains(runLeader.Name));
+                    string verdict = runLeader == null ? "run it now"
+                        : leaderChosen ? $"CHOSEN {runLeader.Name} leads and will lose all ranks (R{runLeader.Rank}); run it only if the division would vanish"
+                        : $"leader {runLeader.Name} (R{runLeader.Rank}) is nobody's pick, running costs the plan nothing";
+                    _waitingSafehouses[kv.Key] = verdict + ". Not ideal: " + string.Join(", ", ev.Wrong.Concat(ev.NotReady));
+                }
             }
         }
 
@@ -1028,6 +1303,16 @@ namespace BetrayalHelper
                 return true;
 
             return Settings.CatarinaPreserveDivision.TryGetValue(division, out var preserve) && preserve;
+        }
+
+        /// <summary>Placement plan as member -> division (listed members of the divisions that must be preserved).</summary>
+        private Dictionary<string, string> BuildTargetMap()
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in GetRequiredMemberDivisions())
+                foreach (var name in kv.Value)
+                    map[name] = kv.Key;
+            return map;
         }
 
         private IEnumerable<KeyValuePair<string, List<string>>> GetRequiredMemberDivisions()
@@ -1074,8 +1359,9 @@ namespace BetrayalHelper
                 var mem = GameController?.Memory;
                 var panel = GameController?.Game?.IngameState?.IngameUi?.SyndicatePanel;
                 if (mem == null || panel == null || panel.Address == 0) return result;
-                long start = mem.Read<long>(panel.Address + 0x3F8);
-                long end = mem.Read<long>(panel.Address + 0x400);
+                int vecOff = Settings.StateVectorOffset.Value;
+                long start = mem.Read<long>(panel.Address + vecOff);
+                long end = mem.Read<long>(panel.Address + vecOff + 8);
                 if (end <= start) return result;
                 int count = (int)Math.Min(4, (end - start) / 160);
                 for (int i = 0; i < count; i++)
@@ -1126,10 +1412,9 @@ namespace BetrayalHelper
                     var ev = EvaluateSafehouse(warningJob);
                     if (ev.Status == "GO")
                         safeAdvice.Add(($"[{warningJob}] >>> GO NOW! {string.Join(", ", ev.Ready)} <<<", new System.Numerics.Vector4(0f, 1f, 0f, 1f)));
-                    else if (ev.Status == "WAIT")
-                        safeAdvice.Add(($"[{warningJob}] WAIT - need rank 3: {string.Join(", ", ev.NotReady)}", new System.Numerics.Vector4(1f, 0.5f, 0f, 1f)));
                     else
-                        safeAdvice.Add(($"[{warningJob}] FIX placement: {string.Join(", ", ev.Wrong)}", new System.Numerics.Vector4(1f, 1f, 0f, 1f)));
+                        // Intel is 100 (this list only holds full divisions): fixing is pointless now, just run it.
+                        safeAdvice.Add(($"[{warningJob}] >>> GO NOW! (intel 100, nothing left to fix) not ideal: {string.Join(", ", ev.Wrong.Concat(ev.NotReady))} <<<", new System.Numerics.Vector4(1f, 0.85f, 0.2f, 1f)));
                 }
 
                 // Show window when at least one division we should run is ready
@@ -1162,32 +1447,32 @@ namespace BetrayalHelper
                     Settings.SafehouseWindowHeight = (int)windowSize.Y;
 
                     ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(0.95f, 0.72f, 0.18f, 1f));
-                    ImGui.Text("SAFEHOUSE READY");
+                    SafeText("SAFEHOUSE READY");
                     ImGui.PopStyleColor();
                     ImGui.SameLine();
-                    ImGui.TextDisabled($"Strategy: {modeLabel}");
+                    SafeTextDisabled($"Strategy: {modeLabel}");
 
-                    ImGui.TextWrapped("Ready divisions: " + string.Join(", ", warnings));
+                    SafeTextWrapped("Ready divisions: " + string.Join(", ", warnings));
 
                     if (Settings.FarmingMode == FarmingMode.CatarinaFocus)
                     {
                         ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(0.4f, 0.8f, 1f, 1f));
-                        ImGui.TextWrapped("Run every ready safehouse to pursue Syndicate Medallions and Catarina access.");
+                        SafeTextWrapped("Run every ready safehouse to pursue Syndicate Medallions and Catarina access.");
                         ImGui.PopStyleColor();
                     }
 
                     ImGui.Spacing();
                     ImGui.Separator();
-                    ImGui.TextDisabled("RECOMMENDATION");
+                    SafeTextDisabled("RECOMMENDATION");
                     foreach (var (text, color) in safeAdvice)
                     {
                         ImGui.PushStyleColor(ImGuiCol.Text, color);
-                        ImGui.TextWrapped(text);
+                        SafeTextWrapped(text);
                         ImGui.PopStyleColor();
                     }
                     ImGui.Separator();
                     ImGui.Spacing();
-                    ImGui.TextDisabled("TARGET MEMBER READINESS");
+                    SafeTextDisabled("TARGET MEMBER READINESS");
                     foreach (var kvp in farmJobs)
                     {
                         var divName = kvp.Key;
@@ -1211,7 +1496,7 @@ namespace BetrayalHelper
                         float progress = divMembers.Count > 0 ? (float)ready / divMembers.Count : 0f;
                         string barLabel = $"{divName} - {ready} of {divMembers.Count} ready";
                         ImGui.ProgressBar(progress, new System.Numerics.Vector2(-1, 0), barLabel);
-                        ImGui.TextWrapped(string.Join("   |   ", details));
+                        SafeTextWrapped(string.Join("   |   ", details));
                         ImGui.Spacing();
                     }
                     ImGui.Spacing();
@@ -1409,12 +1694,12 @@ namespace BetrayalHelper
             var divIntel = ReadDivisionIntel();
 
             string modeName = Settings.FarmingMode == FarmingMode.CatarinaFocus ? "Catarina Focus" : "Safehouse Rewards";
-            ImGui.TextColored(new System.Numerics.Vector4(0.95f, 0.72f, 0.18f, 1f), "BETRAYAL BOARD OVERVIEW");
+            SafeTextColored(new System.Numerics.Vector4(0.95f, 0.72f, 0.18f, 1f), "BETRAYAL BOARD OVERVIEW");
             ImGui.SameLine();
-            ImGui.TextDisabled($"| Mode: {modeName} | On board: {ListBetrayalMasters.Count}/{allMasters.Count}");
+            SafeTextDisabled($"| Mode: {modeName} | On board: {ListBetrayalMasters.Count}/{allMasters.Count}");
             var offBoard = allMasters.Where(n => !ListBetrayalMasters.Any(m => m.Name == n)).ToList();
             if (offBoard.Count > 0)
-                ImGui.TextColored(new System.Numerics.Vector4(0.9f, 0.6f, 0.2f, 1f), "Not on board (prison / absent): " + string.Join(", ", offBoard));
+                SafeTextColored(new System.Numerics.Vector4(0.9f, 0.6f, 0.2f, 1f), "Not on board (prison / absent): " + string.Join(", ", offBoard));
             // TextUnformatted: '%' in TextDisabled would be treated as a printf format.
             ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(0.6f, 0.6f, 0.6f, 1f));
             ImGui.PushTextWrapPos(0f);
@@ -1447,7 +1732,51 @@ namespace BetrayalHelper
 
             // Intel is 100 but the leader / listed members are not ready: same rule as the safehouse window.
             foreach (var waiting in _waitingSafehouses)
-                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.6f, 0.1f, 1f), $"{waiting.Key.ToUpper()} intel 100 - {waiting.Value}");
+                SafeTextColored(new System.Numerics.Vector4(1f, 0.6f, 0.1f, 1f), $"{waiting.Key.ToUpper()} intel 100 - {waiting.Value}");
+
+            // Early warning: a run division is close to 100% intel but its chosen members are not ready (placed + rank 3).
+            // At 100% the division disappears from maps, so finish the setup before that.
+            foreach (var kv in divIntel)
+            {
+                if (kv.Value < 70 || kv.Value >= 100 || !ShouldRunDivision(kv.Key)) continue;
+                var early = EvaluateSafehouse(kv.Key);
+                if (early.Status == "GO") continue;
+                string need = string.Join(", ", early.Wrong.Concat(early.NotReady));
+                // TextUnformatted, never TextColored: a '%' followed by space/dash is a printf conversion and kills the process (0xc0000409).
+                ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f));
+                ImGui.TextUnformatted($"{kv.Key.ToUpper()} intel {kv.Value}% - NOT READY, finish before 100%: {need}");
+                ImGui.PopStyleColor();
+            }
+
+            // Placement plan: every chosen (listed) member sits in its division -> go play Syndicate.
+            // Other members in those divisions do not matter.
+            var planTargets = BuildTargetMap();
+            if (planTargets.Count > 0)
+            {
+                BetrayalMaster? Find(string n) => ListBetrayalMasters.FirstOrDefault(m => m.Name.Equals(n, StringComparison.OrdinalIgnoreCase));
+                // Chosen members must be in their division AND at rank 3 (rank 3 is the priority; higher is always better).
+                var missingPlan = planTargets.Where(kv => Find(kv.Key)?.Job != kv.Value).ToList();
+                var lowRank = planTargets.Keys.Select(Find).Where(m => m != null && m.Rank < 3).Select(m => $"{m!.Name} R{m.Rank}").ToList();
+                if (missingPlan.Count == 0 && lowRank.Count == 0)
+                {
+                    ImGui.PushStyleColor(ImGuiCol.Button, new System.Numerics.Vector4(0.1f, 0.6f, 0.2f, 1f));
+                    ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new System.Numerics.Vector4(0.1f, 0.6f, 0.2f, 1f));
+                    ImGui.PushStyleColor(ImGuiCol.ButtonActive, new System.Numerics.Vector4(0.1f, 0.6f, 0.2f, 1f));
+                    ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 1f, 1f, 1f));
+                    ImGui.Button($"  PLAN READY - all {planTargets.Count} chosen members in place at rank 3: go do Syndicate  ###plan_ready", new System.Numerics.Vector2(-1, 30));
+                    ImGui.PopStyleColor(4);
+                    ImGui.Spacing();
+                }
+                else
+                {
+                    string planText = $"Plan: {planTargets.Count - missingPlan.Count}/{planTargets.Count} chosen members in place";
+                    if (missingPlan.Count > 0)
+                        planText += ". Wrong place: " + string.Join(", ", missingPlan.Select(kv => $"{kv.Key}->{kv.Value}"));
+                    if (lowRank.Count > 0)
+                        planText += ". Below rank 3: " + string.Join(", ", lowRank);
+                    SafeTextDisabled(planText);
+                }
+            }
 
             // Main table with 6 dedicated columns: 4 divisions + Outside + Targets
             if (ImGui.BeginTable("MasterTables", 4, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.Resizable))
@@ -1474,10 +1803,10 @@ namespace BetrayalHelper
                     ImGui.TextUnformatted(divLabel);
                     ImGui.PopStyleColor();
                     divIntel.TryGetValue(headers[t], out int intelPct);
-                    ImGui.TextDisabled($"{(divIsFarm ? "FARM" : "FILLER")} {allLists[t].Count}/{divTarget}");
+                    SafeTextDisabled($"{(divIsFarm ? "FARM" : "FILLER")} {allLists[t].Count}/{divTarget}");
                     ImGui.ProgressBar(intelPct / 100f, new System.Numerics.Vector2(-1, ImGui.GetTextLineHeight() + 6f), "Intel " + intelPct);
                     ImGui.Spacing();
-                    ImGui.TextDisabled($"Leader: {divLeader?.Name ?? "?"} (highlighted)");
+                    SafeTextDisabled($"Leader: {divLeader?.Name ?? "?"} (highlighted)");
                     ImGui.Separator();
 
                     if (ImGui.BeginTable($"TableDiv_{t}", 3, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
@@ -1491,11 +1820,11 @@ namespace BetrayalHelper
                         {
                             ImGui.TableNextRow();
                             ImGui.TableSetColumnIndex(0);
-                            ImGui.TextDisabled("-");
+                            SafeTextDisabled("-");
                             ImGui.TableSetColumnIndex(1);
-                            ImGui.TextDisabled("(empty)");
+                            SafeTextDisabled("(empty)");
                             ImGui.TableSetColumnIndex(2);
-                            ImGui.TextDisabled("-");
+                            SafeTextDisabled("-");
                         }
                         else
                         {
@@ -1505,7 +1834,7 @@ namespace BetrayalHelper
                                 if (master.IsLeader)
                                     ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.ColorConvertFloat4ToU32(new System.Numerics.Vector4(0.55f, 0.42f, 0.05f, 0.55f)));
                                 ImGui.TableSetColumnIndex(0);
-                                ImGui.Text($"{master.Rank}");
+                                SafeText($"{master.Rank}");
 
                                 ImGui.TableSetColumnIndex(1);
                                 System.Numerics.Vector4 color;
@@ -1518,7 +1847,7 @@ namespace BetrayalHelper
                                 else
                                     color = new System.Numerics.Vector4(1f, 0.3f, 0.3f, 1f);    // Intruder / Misplaced (Red)
 
-                                ImGui.TextColored(color, master.Name);
+                                SafeTextColored(color, master.Name);
 
                                 if (ImGui.IsItemHovered())
                                 {
@@ -1528,16 +1857,16 @@ namespace BetrayalHelper
                                         tip += $"\nStatus: {master.GoalAction}";
                                     if (master.SlotIndex >= 0)
                                         tip += $"\nBoard Slot #{master.SlotIndex} at ({master.ScreenX:0}, {master.ScreenY:0})";
-                                    ImGui.SetTooltip(tip);
+                                    SafeTooltip(tip);
                                 }
 
                                 ImGui.TableSetColumnIndex(2);
                                 if (string.IsNullOrEmpty(master.TargetDivision))
-                                    ImGui.TextDisabled("-");
+                                    SafeTextDisabled("-");
                                 else if (master.TargetDivision == headers[t])
-                                    ImGui.TextColored(new System.Numerics.Vector4(0.3f, 1f, 0.3f, 1f), "OK");
+                                    SafeTextColored(new System.Numerics.Vector4(0.3f, 1f, 0.3f, 1f), "OK");
                                 else
-                                    ImGui.TextColored(new System.Numerics.Vector4(1f, 0.4f, 0.3f, 1f), "> " + master.TargetDivision.Substring(0, 3));
+                                    SafeTextColored(new System.Numerics.Vector4(1f, 0.4f, 0.3f, 1f), "> " + master.TargetDivision.Substring(0, 3));
                             }
                         }
 
@@ -1567,9 +1896,9 @@ namespace BetrayalHelper
                     {
                         ImGui.TableNextRow();
                         ImGui.TableSetColumnIndex(0);
-                        ImGui.TextDisabled("(none)");
+                        SafeTextDisabled("(none)");
                         ImGui.TableSetColumnIndex(1);
-                        ImGui.TextDisabled("-");
+                        SafeTextDisabled("-");
                     }
                     else
                     {
@@ -1585,21 +1914,21 @@ namespace BetrayalHelper
                                 ? new System.Numerics.Vector4(1f, 0.6f, 0.1f, 1f)   // Farm target outside (Orange)
                                 : new System.Numerics.Vector4(0.7f, 0.7f, 0.7f, 1f); // Neutral filler (Gray)
 
-                            ImGui.TextColored(color, outsideMaster.Name);
+                            SafeTextColored(color, outsideMaster.Name);
 
                             if (ImGui.IsItemHovered())
                             {
                                 string tip = isFarmTarget
                                     ? $"{outsideMaster.Name} (Farm Target for {outsideMaster.TargetDivision})\nAction: Recruit when appears in encounter"
                                     : $"{outsideMaster.Name} (Reserve filler)";
-                                ImGui.SetTooltip(tip);
+                                SafeTooltip(tip);
                             }
 
                             ImGui.TableSetColumnIndex(1);
                             if (isFarmTarget)
-                                ImGui.TextColored(color, "Recruit");
+                                SafeTextColored(color, "Recruit");
                             else
-                                ImGui.TextDisabled("Reserve");
+                                SafeTextDisabled("Reserve");
                         }
                     }
 
@@ -1620,14 +1949,29 @@ namespace BetrayalHelper
                     {
                         ImGui.TableNextRow();
                         ImGui.TableSetColumnIndex(0);
-                        ImGui.TextDisabled("(none)");
+                        SafeTextDisabled("(none)");
                         ImGui.TableSetColumnIndex(1);
-                        ImGui.TextDisabled("-");
+                        SafeTextDisabled("-");
                     }
                     else
                     {
-                        foreach (var interestingmaster in interestingMasters)
+                        // Left to right like the division columns: Transportation, Fortification, Research, Intervention.
+                        string[] targetOrder = { "Transportation", "Fortification", "Research", "Intervention" };
+                        string TargetDivisionOf(string tgtName)
                         {
+                            var tm = ListBetrayalMasters.FirstOrDefault(tgtM => tgtM.Name == tgtName);
+                            if (!string.IsNullOrEmpty(tm?.TargetDivision)) return tm!.TargetDivision;
+                            return Settings.DivisionMembers.FirstOrDefault(tgtKv => tgtKv.Value != null && tgtKv.Value.Contains(tgtName)).Key ?? "";
+                        }
+                        var sortedTargets = interestingMasters
+                            .Select((tgtN, tgtI) => (Name: tgtN, Div: TargetDivisionOf(tgtN), Index: tgtI))
+                            .OrderBy(tgtT => { int tgtP = Array.IndexOf(targetOrder, tgtT.Div); return tgtP < 0 ? 99 : tgtP; })
+                            .ThenBy(tgtT => tgtT.Index)
+                            .ToList();
+
+                        foreach (var sortedTarget in sortedTargets)
+                        {
+                            string interestingmaster = sortedTarget.Name;
                             ImGui.TableNextRow();
                             ImGui.TableSetColumnIndex(0);
 
@@ -1667,16 +2011,16 @@ namespace BetrayalHelper
                                 statusText = "Outside";
                             }
 
-                            ImGui.TextColored(color, interestingmaster);
+                            SafeTextColored(color, targetDiv.Length > 0 ? $"{interestingmaster} ({targetDiv[0]})" : interestingmaster);
 
                             if (ImGui.IsItemHovered())
                             {
                                 string tip = $"Target: {targetDiv}\nCurrent: {job} (Rank {rank})\nAction: {master?.GoalAction ?? "Recruit"}";
-                                ImGui.SetTooltip(tip);
+                                SafeTooltip(tip);
                             }
 
                             ImGui.TableSetColumnIndex(1);
-                            ImGui.TextColored(color, statusText);
+                            SafeTextColored(color, statusText);
                         }
                     }
 
@@ -1698,7 +2042,7 @@ namespace BetrayalHelper
                 updateSyndicateInfo();
             }
             ImGui.SameLine();
-            ImGui.TextDisabled($"Refresh re-reads the board | {ListBetrayalMasters.Count} members cached");
+            SafeTextDisabled($"Refresh re-reads the board | {ListBetrayalMasters.Count} members cached");
 
             ImGui.End();
         }
@@ -1910,8 +2254,9 @@ namespace BetrayalHelper
             {
                 var mem = GameController?.Memory;
                 if (mem == null || panel == null || panel.Address == 0) { r.Failure = "memory interface or panel unavailable"; return r; }
-                long start = mem.Read<long>(panel.Address + 0x3F8);
-                long end = mem.Read<long>(panel.Address + 0x400);
+                int vecOff = Settings.StateVectorOffset.Value;
+                long start = mem.Read<long>(panel.Address + vecOff);
+                long end = mem.Read<long>(panel.Address + vecOff + 8);
                 if (start == 0 || end <= start || (end - start) % 160 != 0 || (end - start) / 160 > 40)
                 {
                     r.Failure = $"state vector invalid (start=0x{start:X}, end=0x{end:X})";
@@ -1979,6 +2324,7 @@ namespace BetrayalHelper
                 }
                 foreach (var kv in ReadDivisionIntel()) snap.Intel[kv.Key] = kv.Value;
 
+                _history.Targets = BuildTargetMap();
                 int changes = _history.RecordBoard(snap, GameController?.Area?.CurrentArea?.Name ?? "");
                 if (changes > 0) _history.RecordPlan(BuildPlanSnapshot());
                 _history.SaveStats();
@@ -2031,16 +2377,84 @@ namespace BetrayalHelper
             };
         }
 
+        long _lastAutoHealTick;
+
+        /// <summary>
+        /// If the state vector at the configured offset is not a valid vector (a game build moved it, e.g.
+        /// 0x3F8 -> 0x400), runs the deep check and switches to the best candidate whose entries resolve to known
+        /// master names. Without this the prisoner count silently reads 0 and Interrogate is recommended with a full prison.
+        /// </summary>
+        private int _autoHealFails;
+
+        private void AutoHealStateVectorOffset()
+        {
+            long now = Environment.TickCount64;
+            if (now - _lastAutoHealTick < 5000) return;
+            _lastAutoHealTick = now;
+            try
+            {
+                var mem = GameController?.Memory;
+                var panel = GameController?.Game?.IngameState?.IngameUi?.SyndicatePanel;
+                if (mem == null || panel == null || panel.Address == 0) return;
+                int off = Settings.StateVectorOffset.Value;
+                long start = mem.Read<long>(panel.Address + off), end = mem.Read<long>(panel.Address + off + 8);
+                long len = end - start;
+
+                // A std::vector is stored as begin/end/capacity. If the 8 bytes before the current offset are a valid "begin"
+                // whose "end" is our current "start", we are reading end/capacity instead: the stale entries after the end
+                // still resolve to names, so this looks valid but yields garbage (prison read 0 forever). Step back.
+                if (off >= 8)
+                {
+                    long prevStart = mem.Read<long>(panel.Address + off - 8);
+                    long prevLen = start - prevStart;
+                    if (prevStart != 0 && prevLen > 0 && prevLen % 160 == 0 && prevLen / 160 <= 40)
+                    {
+                        LogMessage($"[BetrayalHelper] State vector offset +0x{off:X} is the end pointer of the vector at +0x{off - 8:X}; switching back", 10, Color.Yellow);
+                        Settings.StateVectorOffset.Value = off - 8;
+                        _history?.Count("statevector.endpointer-fix");
+                        _autoHealFails = 0;
+                        return;
+                    }
+                }
+
+                if (start != 0 && len > 0 && len % 160 == 0 && len / 160 <= 40) { _autoHealFails = 0; return; }
+
+                // A torn read while the game updates the vector must not move the offset: require 3 bad ticks in a row (~15 s).
+                if (++_autoHealFails < 3) return;
+                var best = RunDeepCheck().Candidates.FirstOrDefault();
+                if (best == null || best.IsCurrent || best.MatchedNames < Math.Min(4, best.SampledEntries)) return;
+                if (best.Offset == off + 8 || best.Offset == off - 8) return; // neighbours are the same vector's end/capacity, not a new one
+                LogMessage($"[BetrayalHelper] State vector offset +0x{off:X} invalid; switching to +0x{best.Offset:X} ({best.Detail})", 10, Color.Yellow);
+                Settings.StateVectorOffset.Value = best.Offset;
+                _history?.Count("statevector.autoheal");
+            }
+            catch { }
+        }
+
+        private static void CollectVisibleTexts(Element? el, int depth, List<string> acc)
+        {
+            if (el == null || acc.Count >= 40) return;
+            try
+            {
+                var t = el.Text;
+                if (el.IsVisible && !string.IsNullOrWhiteSpace(t)) acc.Add(t.Replace("\n", " / "));
+                if (depth < 5)
+                    foreach (var c in el.Children) CollectVisibleTexts(c, depth + 1, acc);
+            }
+            catch { }
+        }
+
         private void DrawSyndicateBoard(SyndicatePanel syndicatePanel)
         {
+            AutoHealStateVectorOffset();
             updateSyndicateInfo();
             if (!_memoryReadOk)
             {
                 ImGui.SetNextWindowSize(new Vector2N(520, 110), ImGuiCond.FirstUseEver);
                 if (ImGui.Begin("BetrayalHelper - MEMORY READ FAILED###BetrayalMemoryFail"))
                 {
-                    ImGui.TextColored(new System.Numerics.Vector4(1f, 0.3f, 0.3f, 1f), "Syndicate board memory could not be read.");
-                    ImGui.TextWrapped("Neither the HUD wrapper nor the plugin memory offsets (SyndicatePanel + 0x3F8 state vector) returned a valid board. A game patch probably moved the offset. Recommendations are disabled.");
+                    SafeTextColored(new System.Numerics.Vector4(1f, 0.3f, 0.3f, 1f), "Syndicate board memory could not be read.");
+                    SafeTextWrapped($"Neither the HUD wrapper nor the plugin memory offsets (SyndicatePanel + 0x{Settings.StateVectorOffset.Value:X} state vector) returned a valid board. A game patch probably moved the offset. Open System > Deep check. Recommendations are disabled.");
                 }
                 ImGui.End();
                 return;
@@ -2389,6 +2803,8 @@ namespace BetrayalHelper
 
                                 // Check if execute has no effect (already max rank)
                                 bool executeNoEffect = _eventText.Contains("No effect") || _eventText.Contains("Already max rank");
+                                // A division leader must be rank 3 for the safehouse: rank gains on a leader below 3 are worth extra.
+                                bool leaderNeedsRank = _eventMaster.IsLeader && _eventMaster.Rank < 3 && _eventMaster.Job != "None" && !string.IsNullOrEmpty(_eventMaster.Job);
 
                                 Match matchExecute = Regex.Match(_eventText, @"moves to (\w+)");
                                 string jobToMove = matchExecute.Success ? matchExecute.Groups[1].Value : null;
@@ -2409,9 +2825,14 @@ namespace BetrayalHelper
                                     int moveCapacity = Math.Max(1, numMastersWithThisMoveJobAsInterest);
                                     var noMoveSpaceForThisMaster = numMastersCurrentlyOnThisMoveJob >= moveCapacity || (numMastersCurrentlyOnThisMoveJob - numInterestMastersCurrentlyOnThisMoveJob) >= moveCapacity;
                                     /// 2 -2 + 2
+                                    // A member nobody chose does not block anything by moving: a division holds up to 4 (max seen on real boards),
+                                    // so only a full division is a problem for them.
+                                    bool moverListedAnywhere = Settings.DivisionMembers.Values.Any(l => l != null && l.Contains(_eventMaster.Name));
+                                    if (!moverListedAnywhere)
+                                        noMoveSpaceForThisMaster = numMastersCurrentlyOnThisMoveJob >= 4;
                                     if (Settings.DebugMode)
                                     {
-                                        LogMessage($"Masters at {jobToMove}: {numMastersCurrentlyOnThisMoveJob} | masters correctly at this job : {numInterestMastersCurrentlyOnThisMoveJob} | total masters that should be here {numMastersWithThisMoveJobAsInterest} ", 5, Color.Yellow);
+                                        LogMessage($"Masters at {jobToMove}:{numMastersCurrentlyOnThisMoveJob} | masters correctly at this job : {numInterestMastersCurrentlyOnThisMoveJob} | total masters that should be here {numMastersWithThisMoveJobAsInterest} ", 5, Color.Yellow);
                                         LogMessage($"{numMastersCurrentlyOnThisMoveJob} | {numMastersWithThisMoveJobAsInterest} | {numInterestMastersCurrentlyOnThisMoveJob} ", 5, Color.Aqua);
                                         LogMessage($" masterHasInterestOnJob: {masterHasInterestOnJob} isJobOfInterest: {isJobOfInterest} noMoveSpaceForThisMaster: {noMoveSpaceForThisMaster} ", 5, Color.Aqua);
                                     }
@@ -2454,9 +2875,10 @@ namespace BetrayalHelper
                                 else if (_eventMaster.Score == 0 && jobToMove != null)// he is unnalocated, moving to a job
                                 {
                                     var potentialScore = GetScore(_eventMaster.Name, jobToMove, 1);
-                                    if (potentialScore == 1)
+                                    if (potentialScore >= 1 && potentialScore < 30)
                                     {
-                                        _eventOutcomes.Add(new Outcome(OutcomeType.AddBadMemberToBadJob, ActionType.Special, 100, $"{_eventMaster.Name} who is bad gets added to bad job "));
+                                        // Nobody's pick: +1 rank and a place in any division is free value (levels toward rank 3).
+                                        _eventOutcomes.Add(new Outcome(OutcomeType.AddBadMemberToBadJob, ActionType.Special, 100, $"{_eventMaster.Name} not in the plan: +1 rank and moves to {jobToMove}, harmless "));
 
                                     }
                                     else if (potentialScore >= 30)
@@ -2481,9 +2903,27 @@ namespace BetrayalHelper
                                     if (executeNoEffect)
                                         promoteScore = 5;
                                     else
-                                        promoteScore = (int)Math.Round(80 * expectedGain);
+                                        promoteScore = (int)Math.Round((100 + (leaderNeedsRank ? 40 : 0)) * expectedGain);
                                     _eventOutcomes.Add(new Outcome(OutcomeType.PromoteGoodMemberInInterestingJob, ActionType.Special, promoteScore,
                                         $"{_eventMaster.Name} R{_eventMaster.Rank} -> R{resultingRank}{(executeNoEffect ? " (NO EFFECT)" : "")}"));
+                                    AddExecuteIntelligenceOutcome(_eventOutcomes, _eventMaster.Job, resultingRank);
+                                }
+                                else if (_eventMaster.Job != "None" && !string.IsNullOrEmpty(_eventMaster.Job)
+                                    && Settings.FarmingMode != FarmingMode.CatarinaFocus)
+                                {
+                                    // Strategy: level everyone toward rank 3. Promoting a member without a place in the plan
+                                    // (or a chosen member that is still misplaced; rank stays when moved) beats releasing
+                                    // without a level. Chosen members in place score higher in the branch above.
+                                    bool listedAnywhere = Settings.DivisionMembers.Values.Any(l => l != null && l.Contains(_eventMaster.Name));
+                                    int resultingRank = GetRankAfterExecute(_eventMaster.Rank);
+                                    double expectedGain = Math.Min(3 - Math.Clamp(_eventMaster.Rank, 0, 3), 1.0 + ExtraRankChance);
+                                    int perGain = (listedAnywhere ? 40 : 50) + (leaderNeedsRank ? 40 : 0);
+                                    int promoteScore = executeNoEffect ? 0 : (int)Math.Round(perGain * expectedGain);
+                                    _eventOutcomes.Add(new Outcome(
+                                        listedAnywhere ? OutcomeType.PromoteGoodMemberInBadJob : OutcomeType.PromoteBadMemberInBadJob,
+                                        ActionType.Special, promoteScore,
+                                        $"{_eventMaster.Name} R{_eventMaster.Rank} -> R{resultingRank}{(executeNoEffect ? " (NO EFFECT)" : "")} — "
+                                        + (listedAnywhere ? "chosen member, still misplaced (rank stays when moved)" : "not in the plan: level everyone toward rank 3")));
                                     AddExecuteIntelligenceOutcome(_eventOutcomes, _eventMaster.Job, resultingRank);
                                 }
                                 else if (_eventMaster.Score == 1)
@@ -2522,6 +2962,16 @@ namespace BetrayalHelper
                             case "SwapLeader":
                                 _eventOutcomes.AddRange(SwapLeaderRelationship());
                                 break;
+                            case "ExecuteSafehouse":
+                                {
+                                    // Finishing a safehouse requires killing its leader (the dialog only offers Execute): the leader loses
+                                    // all ranks and leaves the division. Not a choice, so Execute is always the answer.
+                                    bool leaderChosen = _eventMaster != null && Settings.DivisionMembers.Values.Any(l => l != null && l.Contains(_eventMaster.Name));
+                                    _eventOutcomes.Add(new Outcome(OutcomeType.PromoteBadMemberInBadJob, ActionType.Special, 100,
+                                        $"Safehouse leader {_eventMaster?.Name} must be executed to finish the run (forced)"
+                                        + (leaderChosen ? " - chosen member: loses all ranks and leaves the division, make a non-chosen member the leader before the next run" : "")));
+                                    break;
+                                }
                             case "RemoveNPCFromOrg":
                                 _eventOutcomes.AddRange(RemoveNPCFromOrg());
                                 break;
@@ -2949,6 +3399,26 @@ namespace BetrayalHelper
         /// +25 when it reaches 100. Divisions that are not run (Filler): intel is free, worth 1 per useful
         /// point - enough to beat Release, never enough to beat a real option. "Useful" is capped by the room left to 100.
         /// </summary>
+        /// <summary>The division's leader and every chosen member are in place at rank 3 (intel not considered).</summary>
+        private bool DivisionReadyIgnoringIntel(string job)
+        {
+            if (Settings.FarmingMode == FarmingMode.CatarinaFocus) return true;
+            return EvaluateSafehouse(job).Status == "GO";
+        }
+
+        /// <summary>
+        /// Penalty for intel that fills (or nearly fills) a run division whose chosen members are not ready yet.
+        /// At 100% the division stops appearing in maps, so the setup must be finished before that.
+        /// </summary>
+        private int PrematureIntelPenalty(string job, int gain)
+        {
+            if (!ShouldRunDivision(job) || DivisionReadyIgnoringIntel(job)) return 0;
+            int current = ReadDivisionIntel().TryGetValue(job, out var c) ? c : 0;
+            if (current + gain >= 100) return -80;
+            if (current + gain >= 85) return -25;
+            return 0;
+        }
+
         private Outcome BuildIntelOutcome(string job, int gain)
         {
             int current = ReadDivisionIntel().TryGetValue(job, out var cur) ? cur : 0;
@@ -2956,10 +3426,14 @@ namespace BetrayalHelper
             bool wanted = _jobsToGainIntelligence != null && _jobsToGainIntelligence.Contains(job);
             if (wanted)
             {
-                int perPoint = Settings.FarmingMode == FarmingMode.CatarinaFocus ? 9 : 6;
-                int completionBonus = (current + gain >= 100 && current < 100) ? 25 : 0;
-                return new Outcome(OutcomeType.GainInformationToInterestingJob, ActionType.Special, useful * perPoint + completionBonus,
-                    $"+{gain} {job} intelligence ({current}/100, {useful} useful{(completionBonus > 0 ? ", completes safehouse" : "")})");
+                // Intel is only worth full value when the chosen members of the division are already in place at
+                // rank 3: a full bar hides the division from maps, so it must not fill before the setup is ready.
+                bool ready = DivisionReadyIgnoringIntel(job);
+                int perPoint = Settings.FarmingMode == FarmingMode.CatarinaFocus ? 9 : (ready ? 6 : 2);
+                int completionBonus = ready && (current + gain >= 100 && current < 100) ? 25 : 0;
+                int guard = PrematureIntelPenalty(job, gain);
+                return new Outcome(OutcomeType.GainInformationToInterestingJob, ActionType.Special, useful * perPoint + completionBonus + guard,
+                    $"+{gain} {job} intelligence ({current}/100, {useful} useful{(completionBonus > 0 ? ", completes safehouse" : "")}{(ready ? "" : ", members NOT ready (place + rank 3 first)")}{(guard != 0 ? $", premature {guard}" : "")})");
             }
             return new Outcome(OutcomeType.GainInformationToBadJob, ActionType.Special, useful,
                 $"+{gain} {job} intelligence ({current}/100): free, division is not run");
@@ -3091,7 +3565,7 @@ namespace BetrayalHelper
                 if (member1 != null && member2 != null)
                     AddRelationshipOutcome(eventOutcome, "Rivals", member1, member2);
 
-                int intelligenceScore = stealGoodIntel ? intelligenceAmount * 6 : -intelligenceAmount * 2;
+                int intelligenceScore = stealGoodIntel ? intelligenceAmount * 6 + PrematureIntelPenalty(encounterType, intelligenceAmount) : -intelligenceAmount * 2;
                 eventOutcome.Add(new Outcome(
                     stealGoodIntel ? OutcomeType.GainInformationToInterestingJob : OutcomeType.GainInformationToBadJob,
                     ActionType.Special,
@@ -3327,6 +3801,26 @@ namespace BetrayalHelper
 
                 var newLeader = ListBetrayalMasters.FirstOrDefault(master => master.Name == newLeaderName);
 
+                // Leader rules: the leader must be rank 3 for the safehouse and is killed to finish it (loses all ranks and the
+                // division slot), so the best leader is a rank 3 member nobody chose; a chosen member should not lead.
+                if (newLeader != null)
+                {
+                    var oldLeader = ListBetrayalMasters.FirstOrDefault(m => m.Job == safehouse && m.IsLeader && m.Name != newLeader.Name);
+                    bool newChosen = Settings.DivisionMembers.Values.Any(l => l != null && l.Contains(newLeader.Name));
+                    bool oldChosen = oldLeader != null && Settings.DivisionMembers.Values.Any(l => l != null && l.Contains(oldLeader.Name));
+                    int leaderScore = 0;
+                    var why = new List<string>();
+                    int oldRank = oldLeader?.Rank ?? 0;
+                    if (newLeader.Rank >= 3 && oldRank < 3) { leaderScore += 60; why.Add($"leader becomes R3 (was R{oldRank})"); }
+                    else if (newLeader.Rank < 3 && oldRank >= 3) { leaderScore -= 80; why.Add($"leader drops to R{newLeader.Rank} (was R3)"); }
+                    else if (newLeader.Rank != oldRank) { leaderScore += 20 * (newLeader.Rank - oldRank); why.Add($"leader rank R{oldRank} -> R{newLeader.Rank}"); }
+                    if (newChosen && !oldChosen) { leaderScore -= 40; why.Add("a chosen member would lead and be killed at the run"); }
+                    else if (!newChosen && oldChosen) { leaderScore += 40; why.Add("a chosen member stops being the leader"); }
+                    if (leaderScore != 0)
+                        eventOutcome.Add(new Outcome(leaderScore > 0 ? OutcomeType.PromoteGoodMemberInInterestingJob : OutcomeType.AddBadMemberToInterestingJob,
+                            ActionType.Special, leaderScore, $"{newLeader.Name} leads {safehouse}: {string.Join("; ", why)}"));
+                }
+
                 if (Settings.DebugMode)
                 {
                     LogMessage("member 1  " + member1, 5, Color.Yellow);
@@ -3427,7 +3921,12 @@ namespace BetrayalHelper
                     // Assigned member in their farm division = high value
                     if (Settings.DivisionMembers.TryGetValue(job, out var divMembers) && divMembers.Contains(name))
                         return 30 + Math.Clamp(rank, 0, 3) * 10;
-                    // Any other member in a farm division = unwanted
+                    // Member not listed in any division: placement is up to the game (random), so it is
+                    // neutral everywhere (not evicted), with a small bonus per rank to push it toward rank 3.
+                    bool listedAnywhere = Settings.DivisionMembers.Values.Any(m => m != null && m.Contains(name));
+                    if (!listedAnywhere)
+                        return 1 + Math.Clamp(rank, 0, 3);
+                    // Listed member in someone else's division = wrong place
                     return -1;
                 }
                 else
@@ -3655,7 +4154,7 @@ namespace BetrayalHelper
 
             // Interrogation generates intelligence over three encounters but removes
             // the member from the reinforcement pool for that time.
-            int intelligenceValue = shouldRun ? member.Rank * 10 : -member.Rank * 8;
+            int intelligenceValue = shouldRun ? member.Rank * 10 + PrematureIntelPenalty(member.Job, 6) : -member.Rank * 8;
             int expectedRankLossPenalty = member.Score >= 30
                 ? -(int)Math.Round(25 * (1.0 - preserveRankChance))
                 : 0;
@@ -3794,6 +4293,14 @@ namespace BetrayalHelper
                 return;
             }
 
+            // 3/3 prisoners: Interrogate is unavailable. If it is the only outcome group, fall back to Release
+            // instead of recommending it anyway.
+            if (interrogationQueueFull && outcomes.All(o => o.Action == ActionType.Interrogate))
+            {
+                outcomes = outcomes.ToList();
+                outcomes.Add(new Outcome(OutcomeType.NeutralBetweenBadMembers, ActionType.Release, 0, "Prison full (3/3): Interrogate unavailable"));
+            }
+
             // Group by ActionType and calculate total scores
             var topGroup = outcomes
                 .GroupBy(o => o.Action)
@@ -3831,6 +4338,34 @@ namespace BetrayalHelper
                         g => (object)new { total = g.Sum(o => o.Score), items = g.Select(o => new { score = o.Score, text = o.Description }).ToList() });
                     string recommended = topGroup.ActionType.ToString();
                     string signature = eventKey + "|" + recommended + "|" + string.Join(",", outcomes.GroupBy(o => o.Action).Select(g => g.Key + ":" + g.Sum(o => o.Score)));
+                    var uiTexts = new List<string>();
+                    try { CollectVisibleTexts(syndicatePanel?.EventElement ?? syndicatePanel?.BetrayalEventData, 0, uiTexts); } catch { }
+                    // "<Name> moves to <Division>": the mover is often not the event's member (PromoteNPC Vagan -> "Janus moves to Fortification").
+                    var moveMatch = Regex.Match(_eventText ?? "", @"(?:^|\.\s+)([^.]+?) moves to (\w+)");
+                    var decisionCtx = new DecisionContext
+                    {
+                        EventId = eventId,
+                        Action = _eventAction ?? "Unknown",
+                        Text = _eventText ?? "",
+                        Member = _masterText ?? "",
+                        MemberRank = _eventMaster?.Rank ?? 0,
+                        PrisonQueueFull = interrogationQueueFull,
+                        Recommended = recommended,
+                        RecommendedTotal = topGroup.TotalScore,
+                        GroupTotals = outcomes.GroupBy(o => o.Action).ToDictionary(g => g.Key.ToString(), g => g.Sum(o => o.Score)),
+                        MoveTarget = moveMatch.Success ? moveMatch.Groups[2].Value : null,
+                        MoveMember = moveMatch.Success ? moveMatch.Groups[1].Value.Trim() : null,
+                        Targets = BuildTargetMap(),
+                        Meta = new Dictionary<string, object?>
+                        {
+                            ["build"] = "2026-11-20-analysis-v2",
+                            ["mode"] = Settings.FarmingMode.ToString(),
+                            ["enduringLegacy"] = Settings.EnduringLegacy.Value,
+                            ["unconditionalRelease"] = Settings.UnconditionalRelease.Value,
+                            ["stateVectorOffset"] = Settings.StateVectorOffset.Value,
+                            ["boardSource"] = _boardSource
+                        }
+                    };
                     _history.RecordDecision(signature, new
                     {
                         t = DateTime.Now.ToString("yyyy-MM-dd'T'HH:mm:ss.fff"),
@@ -3846,6 +4381,9 @@ namespace BetrayalHelper
                         recommendedTotal = topGroup.TotalScore,
                         groups = groupRecords,
                         prisonQueueFull = interrogationQueueFull,
+                        prisonRead = _lastPrisonDiag,
+                        uiTexts = uiTexts,
+                        prisonCounterText = _lastInterrogationCounterText,
                         settings = new
                         {
                             mode = Settings.FarmingMode.ToString(),
@@ -3854,7 +4392,7 @@ namespace BetrayalHelper
                             unconditionalRelease = Settings.UnconditionalRelease.Value
                         },
                         plan = BuildPlanSnapshot()
-                    }, recommended, _eventAction ?? "Unknown");
+                    }, recommended, _eventAction ?? "Unknown", Settings.EnableAnalysis.Value ? decisionCtx : null);
                 }
                 catch { }
             }
@@ -3909,10 +4447,14 @@ namespace BetrayalHelper
         private bool GetInterrogationQueueFullForCurrentEvent(SyndicatePanel? syndicatePanel)
         {
             string eventKey = $"{_eventAction}|{_masterText}|{_eventText}";
-            if (eventKey == _interrogationQueueEventKey)
+            // Re-read at most every 400 ms instead of once per event: the first frame of an event can see
+            // the prisoner list before the previous choice has been written to memory.
+            long now = Environment.TickCount64;
+            if (eventKey == _interrogationQueueEventKey && now - _interrogationQueueReadTick < 400)
                 return _cachedInterrogationQueueFull;
 
             _interrogationQueueEventKey = eventKey;
+            _interrogationQueueReadTick = now;
             _cachedInterrogationQueueFull = ReadInterrogationQueueFull(syndicatePanel);
             return _cachedInterrogationQueueFull;
         }
@@ -3924,23 +4466,33 @@ namespace BetrayalHelper
         /// </summary>
         private List<(string Name, int TurnsLeft)> ReadPrisonersFromMemory()
         {
-            var result = new List<(string, int)>();
+            var result = new List<(string Name, int TurnsLeft)>();
             var mem = GameController?.Memory;
             var panel = GameController?.Game?.IngameState?.IngameUi?.SyndicatePanel;
             if (mem == null || panel == null || panel.Address == 0) return result;
-            long start = mem.Read<long>(panel.Address + 0x3F8);
-            long end = mem.Read<long>(panel.Address + 0x400);
-            if (start == 0 || end <= start || (end - start) % 160 != 0) return result;
+            int vecOff = Settings.StateVectorOffset.Value;
+            long start = mem.Read<long>(panel.Address + vecOff);
+            long end = mem.Read<long>(panel.Address + vecOff + 8);
+            if (start == 0 || end <= start || (end - start) % 160 != 0)
+            {
+                _lastPrisonDiag = $"state vector invalid (start=0x{start:X}, end=0x{end:X}): prisoner count unknown, treated as 0";
+                return result;
+            }
             int n = (int)Math.Min(40, (end - start) / 160);
+            var outOfRange = new List<string>();
             for (int i = 0; i < n; i++)
             {
                 long st = start + i * 160;
                 int turns = mem.Read<int>(st + 0x94);
-                if (turns <= 0 || turns > 3) continue;
+                // +0x94 is 1..4 in practice (Riker = 4 while the game showed 2/3); anything above 10 is garbage.
+                if (turns > 10 || turns < 0) outOfRange.Add($"#{i}:{turns}");
+                if (turns <= 0 || turns > 10) continue;
                 long targetPtr = mem.Read<long>(st + 0x08);
                 long namePtr = targetPtr != 0 ? mem.Read<long>(targetPtr) : 0;
                 result.Add((NormalizeName(ReadStateString(mem, namePtr)), turns));
             }
+            _lastPrisonDiag = $"{result.Count} prisoner(s) [{string.Join(", ", result.Select(x => $"{x.Name}:{x.TurnsLeft}"))}], {n} state entries"
+                + (outOfRange.Count > 0 ? $", OUT-OF-RANGE +0x94 values ignored: {string.Join(" ", outOfRange)}" : "");
             return result;
         }
 

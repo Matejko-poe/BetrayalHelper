@@ -4,6 +4,28 @@ All notable changes to BetrayalHelper are documented here. The format follows Ke
 
 ## [Unreleased]
 
+### Changed (analysis is optional)
+- The whole outcome analysis is now a single option, **Enable analysis** (Analysis tab checkbox, `EnableAnalysis`), **off by default**. When off, nothing is compared, no `outcomes.jsonl` / `analysis.json` is written and decision context is not built. Normal history recording (`RecordHistory`) is unchanged.
+
+### Fixed (state vector offset, leader choice)
+- Auto-heal moved the state vector offset from +0x400 to +0x408 (the end pointer of the same vector, whose stale entries still resolve to names), after which the prison read garbage and stayed at 0. It now steps back when the 8 bytes before the offset form a valid begin pointer, ignores neighbouring offsets as candidates, and needs 3 bad checks in a row before moving. Prison and 'prison full' data recorded between 2026-11-20 20:35 and the fix is unreliable.
+- `SwapLeader` (Betray) is scored on the leader: rank 3 leader +60, losing a rank 3 leader -80, a chosen member leading -40 (killed at the run), a chosen leader replaced by a non-chosen one +40.
+
+### Changed (rank priority, safehouse messages)
+- Rank gains are worth more: Execute on a chosen member in place is 100 per rank (was 80), chosen but misplaced 40 (was 30), unlisted 50 (was 40). A division leader below rank 3 gets +40 per rank on top, because the leader must be rank 3 for the safehouse.
+- At 100% intel the board banner and Safehouse Ready window always say RUN NOW (nothing can be fixed any more); missing members or ranks are listed only as 'not ideal'.
+- The safehouse leader event (`ExecuteSafehouse`) always recommends Execute: the dialog offers nothing else and the leader loses all ranks.
+
+### Added (outcome analysis)
+- `OutcomeAnalyzer.cs` and the **Analysis** tab: after every encounter choice the board before and after is compared. Written to `history/outcomes.jsonl` (one `outcome` per event: inferred action vs recommendation, plan progress, for "moves to X" whether the member landed there and which correct members were displaced or swapped; plus `run_shuffle` / `background_shuffle` records for changes outside events) and `history/analysis.json` (aggregates). The tab shows plain-English findings, the placement plan now, event-type results, the last events, and buttons to copy a report, open the folder or reset.
+- The chosen action is inferred from the diffs (prison up = Interrogate, other change = Special, no change = Release), so treat it as a heuristic.
+
+### Changed (intel before readiness)
+- Intel into a run division is worth full value only when its leader and chosen members are in place at rank 3; otherwise it scores 2 per point with no completion bonus and a -80 / -25 penalty near 100%. Board Overview warns in red from 70% intel when the division is not ready, and shows a green PLAN READY bar only when all chosen members are placed at rank 3.
+
+### Changed (scoring)
+- Members not listed in any division are neutral (`1 + rank`) in Farm divisions instead of -1, so they are no longer evicted; the game decides where they sit.
+
 ## [1.5.0] - 2026-11-18
 
 ### Changed (safehouse readiness)
