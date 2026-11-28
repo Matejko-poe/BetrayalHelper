@@ -4,6 +4,10 @@ All notable changes to BetrayalHelper are documented here. The format follows Ke
 
 ## [Unreleased]
 
+### Changed (lighter readiness gate, no premature-intel penalty)
+- Safehouse is GO when the division leader is at rank 3 (CatarinaFocus: intel only). Listed members no longer block it; they are still listed as not ideal. Reason: history 2026-11-17..27 showed 0 of 7 analysed runs ready, plan placement stuck at 2-4 of 8, and every run resets the leader.
+- Removed `PrematureIntelPenalty` (-80 / -25). Intel into a run division is always 6 per useful point (9 in Catarina Focus); the +25 completion bonus still needs the leader at rank 3.
+
 ### Changed (analysis is optional)
 - The whole outcome analysis is now a single option, **Enable analysis** (Analysis tab checkbox, `EnableAnalysis`), **off by default**. When off, nothing is compared, no `outcomes.jsonl` / `analysis.json` is written and decision context is not built. Normal history recording (`RecordHistory`) is unchanged.
 

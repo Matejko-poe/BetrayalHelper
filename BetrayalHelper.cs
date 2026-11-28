@@ -1238,9 +1238,10 @@ namespace BetrayalHelper
         }
 
         /// <summary>
-        /// Can this division's safehouse be run now (apart from intel)? SafehouseRewards: the division leader and every
-        /// configured member must be in the division at rank 3. CatarinaFocus: ranks are not required (medallions).
-        /// Status: "GO", "WAIT" (someone below rank 3) or "FIX" (someone missing / in the wrong division).
+        /// Can this division's safehouse be run now (apart from intel)? SafehouseRewards: the division leader must be
+        /// at rank 3. Listed members are advisory: they are still reported in the lists but do not block "GO".
+        /// CatarinaFocus: ranks are not required (medallions).
+        /// Status: "GO", "WAIT" (leader below rank 3) or "FIX" (no leader found).
         /// </summary>
         private (string Status, List<string> Ready, List<string> NotReady, List<string> Wrong) EvaluateSafehouse(string division)
         {
@@ -1269,7 +1270,8 @@ namespace BetrayalHelper
                 else notReady.Add($"{member} - Rank {m.Rank} / 3");
             }
 
-            string status = wrong.Count > 0 ? "FIX" : notReady.Count > 0 ? "WAIT" : "GO";
+            bool leaderOk = !needRanks || (leader != null && leader.Rank >= 3);
+            string status = leaderOk ? "GO" : leader == null ? "FIX" : "WAIT";
             return (status, ready, notReady, wrong);
         }
 
@@ -3399,24 +3401,11 @@ namespace BetrayalHelper
         /// +25 when it reaches 100. Divisions that are not run (Filler): intel is free, worth 1 per useful
         /// point - enough to beat Release, never enough to beat a real option. "Useful" is capped by the room left to 100.
         /// </summary>
-        /// <summary>The division's leader and every chosen member are in place at rank 3 (intel not considered).</summary>
+        /// <summary>The division leader is at rank 3 (intel not considered).</summary>
         private bool DivisionReadyIgnoringIntel(string job)
         {
             if (Settings.FarmingMode == FarmingMode.CatarinaFocus) return true;
             return EvaluateSafehouse(job).Status == "GO";
-        }
-
-        /// <summary>
-        /// Penalty for intel that fills (or nearly fills) a run division whose chosen members are not ready yet.
-        /// At 100% the division stops appearing in maps, so the setup must be finished before that.
-        /// </summary>
-        private int PrematureIntelPenalty(string job, int gain)
-        {
-            if (!ShouldRunDivision(job) || DivisionReadyIgnoringIntel(job)) return 0;
-            int current = ReadDivisionIntel().TryGetValue(job, out var c) ? c : 0;
-            if (current + gain >= 100) return -80;
-            if (current + gain >= 85) return -25;
-            return 0;
         }
 
         private Outcome BuildIntelOutcome(string job, int gain)
@@ -3429,11 +3418,10 @@ namespace BetrayalHelper
                 // Intel is only worth full value when the chosen members of the division are already in place at
                 // rank 3: a full bar hides the division from maps, so it must not fill before the setup is ready.
                 bool ready = DivisionReadyIgnoringIntel(job);
-                int perPoint = Settings.FarmingMode == FarmingMode.CatarinaFocus ? 9 : (ready ? 6 : 2);
+                int perPoint = Settings.FarmingMode == FarmingMode.CatarinaFocus ? 9 : 6;
                 int completionBonus = ready && (current + gain >= 100 && current < 100) ? 25 : 0;
-                int guard = PrematureIntelPenalty(job, gain);
-                return new Outcome(OutcomeType.GainInformationToInterestingJob, ActionType.Special, useful * perPoint + completionBonus + guard,
-                    $"+{gain} {job} intelligence ({current}/100, {useful} useful{(completionBonus > 0 ? ", completes safehouse" : "")}{(ready ? "" : ", members NOT ready (place + rank 3 first)")}{(guard != 0 ? $", premature {guard}" : "")})");
+                return new Outcome(OutcomeType.GainInformationToInterestingJob, ActionType.Special, useful * perPoint + completionBonus,
+                    $"+{gain} {job} intelligence ({current}/100, {useful} useful{(completionBonus > 0 ? ", completes safehouse" : "")}{(ready ? "" : ", leader not rank 3 yet")})");
             }
             return new Outcome(OutcomeType.GainInformationToBadJob, ActionType.Special, useful,
                 $"+{gain} {job} intelligence ({current}/100): free, division is not run");
@@ -3565,7 +3553,7 @@ namespace BetrayalHelper
                 if (member1 != null && member2 != null)
                     AddRelationshipOutcome(eventOutcome, "Rivals", member1, member2);
 
-                int intelligenceScore = stealGoodIntel ? intelligenceAmount * 6 + PrematureIntelPenalty(encounterType, intelligenceAmount) : -intelligenceAmount * 2;
+                int intelligenceScore = stealGoodIntel ? intelligenceAmount * 6 :-intelligenceAmount * 2;
                 eventOutcome.Add(new Outcome(
                     stealGoodIntel ? OutcomeType.GainInformationToInterestingJob : OutcomeType.GainInformationToBadJob,
                     ActionType.Special,
@@ -4154,7 +4142,7 @@ namespace BetrayalHelper
 
             // Interrogation generates intelligence over three encounters but removes
             // the member from the reinforcement pool for that time.
-            int intelligenceValue = shouldRun ? member.Rank * 10 + PrematureIntelPenalty(member.Job, 6) : -member.Rank * 8;
+            int intelligenceValue = shouldRun ? member.Rank * 10 :-member.Rank * 8;
             int expectedRankLossPenalty = member.Score >= 30
                 ? -(int)Math.Round(25 * (1.0 - preserveRankChance))
                 : 0;
